@@ -29,7 +29,12 @@ from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
 
 from Espalier import MAF
-from Espalier.ARGNodeTypes import COMMON_ANCESTOR_FLAG, count_recombinant_nodes
+from Espalier.ARGNodeTypes import (
+    COMMON_ANCESTOR_FLAG,
+    count_recombinant_nodes,
+    count_recombination_events,
+)
+from Espalier.ReassortmentEvents import cluster_reassortment_events
 
 try:
     import msprime
@@ -155,6 +160,7 @@ class SimulatedDataset:
                 ),
             },
         }
+        manifest.update(self.topology_visible_truth())
         if self.mutation_rate_per_year is not None:
             manifest["mutation_rate_per_year"] = self.mutation_rate_per_year
         if self.invariant_fraction_by_segment is not None:
@@ -162,6 +168,25 @@ class SimulatedDataset:
         if self.flu_calibration is not None:
             manifest["flu_calibration"] = self.flu_calibration
         return manifest
+
+    def topology_visible_truth(self) -> Dict[str, object]:
+        """
+            Event counts and a rate target that match what segment trees can show.
+
+            The full ARG can contain recombinations that leave no net tip-topology
+            change between segment trees. Rate estimates built from MAF / segment-set
+            clustering therefore cannot recover the generative boundary_rate; they
+            recover approximately boundary_rate * (visible_events / full_events).
+            Callers that score inferred rates should use topology_visible_boundary_rate.
+        """
+
+        return _topology_visible_truth(
+            self.ancestry_ts,
+            self.segment_intervals,
+            self.sample_labels,
+            self.segment_names,
+            self.boundary_rate,
+        )
 
 
 @dataclass
@@ -402,18 +427,30 @@ def build_boundary_rate_map(
     if not boundary_positions:
         return msprime.RateMap(position=[0, total_length], rate=[background_rate])
 
+    # One-site hotspots are [boundary, boundary+1). A length-1 segment puts the next
+    # boundary exactly at the previous hotspot end, so blindly appending both ends
+    # produces a non-strictly-increasing position vector. Advance a cursor and only
+    # emit coordinates past it.
     position = [0.0]
     rate = []
-    cursor = 0
+    cursor = 0.0
     for index, boundary in enumerate(boundary_positions):
-        position.append(float(boundary))
-        rate.append(float(background_rate))
+        boundary = float(boundary)
+        if boundary > cursor:
+            position.append(boundary)
+            rate.append(float(background_rate))
+            cursor = boundary
 
-        hotspot_end = min(boundary + 1, total_length)
-        position.append(float(hotspot_end))
-        hotspot_rate = boundary_rate if index in selected_indexes else background_rate
-        rate.append(float(hotspot_rate))
-        cursor = hotspot_end
+        hotspot_end = min(boundary + 1.0, float(total_length))
+        if hotspot_end > cursor:
+            position.append(hotspot_end)
+            hotspot_rate = boundary_rate if index in selected_indexes else background_rate
+            rate.append(float(hotspot_rate))
+            cursor = hotspot_end
+        elif index in selected_indexes and rate:
+            # Collapsed onto the previous interval (zero-width remainder); keep the
+            # selected hotspot rate rather than leaving background in place.
+            rate[-1] = float(boundary_rate)
 
     if cursor < total_length:
         position.append(float(total_length))
@@ -914,23 +951,95 @@ def simulate_stochastic_benchmark(
     )
 
 
+def _sample_label_map(sample_labels: Sequence[str], sample_ids: Sequence[int]) -> Dict[str, str]:
+    return {
+        str(int(sample_id) + 1): sample_labels[index]
+        for index, sample_id in enumerate(sample_ids)
+    }
+
+
+def _segment_dendropy_trees(
+    ancestry_ts: tskit.TreeSequence,
+    segment_intervals: Sequence[Tuple[int, int]],
+    sample_labels: Sequence[str],
+) -> List[dendropy.Tree]:
+    """
+        Build one dendropy tree per segment, sharing a single TaxonNamespace.
+
+        MAF compares split bitmasks, which are only valid within one namespace. Building
+        each segment tree independently makes bitmasks incomparable and inflates event
+        counts. Load numeric tip labels first, then rename taxa once all trees exist.
+    """
+
+    taxon_namespace = dendropy.TaxonNamespace()
+    trees = [
+        _tskit_tree_to_dendropy_tree(ancestry_ts.at(start), taxon_namespace)
+        for start, _end in segment_intervals
+    ]
+    label_map = _sample_label_map(sample_labels, ancestry_ts.samples())
+    for taxon in taxon_namespace:
+        taxon.label = label_map.get(taxon.label, taxon.label)
+    return trees
+
+
+def _topology_visible_truth(
+    ancestry_ts: tskit.TreeSequence,
+    segment_intervals: Sequence[Tuple[int, int]],
+    sample_labels: Sequence[str],
+    segment_names: Sequence[str],
+    boundary_rate: float,
+) -> Dict[str, object]:
+    trees = _segment_dendropy_trees(ancestry_ts, segment_intervals, sample_labels)
+    cluster_summary = cluster_reassortment_events(
+        trees,
+        segment_names=list(segment_names),
+    )
+    full_events = int(count_recombination_events(ancestry_ts))
+    visible_events = int(cluster_summary.get("segment_set_event_count", 0))
+    visible_fraction = (visible_events / full_events) if full_events > 0 else None
+    if full_events > 0 and boundary_rate > 0:
+        visible_rate = float(boundary_rate) * float(visible_events) / float(full_events)
+    elif boundary_rate <= 0:
+        visible_rate = 0.0
+    else:
+        visible_rate = 0.0
+
+    return {
+        "full_arg_recombination_events": full_events,
+        "topology_visible_maf_event_cluster_count": int(
+            cluster_summary["event_cluster_count"]
+        ),
+        "topology_visible_segment_set_event_count": visible_events,
+        "topology_visible_event_fraction": visible_fraction,
+        "topology_visible_boundary_rate": visible_rate,
+    }
+
+
 def _tree_to_labeled_dendropy_tree(
     tree: tskit.Tree,
     sample_labels: Sequence[str],
+    taxon_namespace: Optional[dendropy.TaxonNamespace] = None,
 ) -> dendropy.Tree:
-    label_map = {
-        str(int(sample_id) + 1): sample_labels[index]
-        for index, sample_id in enumerate(tree.tree_sequence.samples())
-    }
-    rooted_newick = tree.newick(root=tree.roots[0])
-    dendro_tree = dendropy.Tree.get(
-        data=rooted_newick,
-        schema="newick",
-        rooting="default-rooted",
-        preserve_underscores=True,
-    )
-    for leaf in dendro_tree.leaf_node_iter():
-        leaf.taxon.label = label_map.get(leaf.taxon.label, leaf.taxon.label)
+    """
+        Convert a tskit local tree to a labeled dendropy tree.
+
+        Prefer _segment_dendropy_trees when converting several segments for MAF work so
+        they share a TaxonNamespace. The optional namespace argument is for callers that
+        already manage sharing themselves; tip labels are remapped after parsing, so the
+        namespace must still contain the numeric tskit labels at parse time.
+    """
+
+    if taxon_namespace is None:
+        taxon_namespace = dendropy.TaxonNamespace()
+        owns_namespace = True
+    else:
+        owns_namespace = False
+
+    label_map = _sample_label_map(sample_labels, tree.tree_sequence.samples())
+    dendro_tree = _tskit_tree_to_dendropy_tree(tree, taxon_namespace)
+    if owns_namespace:
+        for taxon in taxon_namespace:
+            taxon.label = label_map.get(taxon.label, taxon.label)
     return dendro_tree
 
 
@@ -948,7 +1057,16 @@ def write_reassortment_dataset(dataset: SimulatedDataset, output_dir: str) -> Di
     haplotypes = _render_full_haplotypes(dataset)
     seq_files = []
     tree_files = []
-    for segment_name, (start, end) in zip(dataset.segment_names, dataset.segment_intervals):
+    segment_trees = _segment_dendropy_trees(
+        dataset.ancestry_ts,
+        dataset.segment_intervals,
+        dataset.sample_labels,
+    )
+    for segment_name, (start, end), dendro_tree in zip(
+        dataset.segment_names,
+        dataset.segment_intervals,
+        segment_trees,
+    ):
         seq_file = align_dir / f"{segment_name}.fasta"
         records = []
         for label, haplotype in zip(dataset.sample_labels, haplotypes):
@@ -963,8 +1081,6 @@ def write_reassortment_dataset(dataset: SimulatedDataset, output_dir: str) -> Di
         SeqIO.write(records, seq_file, "fasta")
         seq_files.append(str(seq_file))
 
-        tree = dataset.ancestry_ts.at(start)
-        dendro_tree = _tree_to_labeled_dendropy_tree(tree, dataset.sample_labels)
         tree_file = tree_dir / f"{segment_name}.fasta.rooted.tre"
         dendro_tree.write(
             path=str(tree_file),

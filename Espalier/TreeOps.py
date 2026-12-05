@@ -12,6 +12,7 @@
 
 import dendropy
 import logging
+from Espalier.TreeTime import TREE_UNITS_SUBSTITUTIONS, calc_consistent_node_ages
 
 """
     Functions for operating on tree topologies including SPR moves
@@ -42,12 +43,12 @@ def extract_subtree(tree,node):
     return subtree
 
 
-def regraft_subtree(subtree,graft_node,graft_node_age,min_edge_length=0.0):
+def regraft_subtree(subtree,graft_node,graft_node_age,min_edge_length=0.0,tree_units=TREE_UNITS_SUBSTITUTIONS):
     
     """
         
         Regraft subtree to tree at graft_node.
-        Length of edge connecting subtree to graft_node is determined by graft_node_ag.e
+        Length of edge connecting subtree to graft_node is determined by graft_node_age.
     
         Parameters:     
            subtree (dendropy.Tree): subtree to regraft
@@ -55,13 +56,14 @@ def regraft_subtree(subtree,graft_node,graft_node_age,min_edge_length=0.0):
            graft_node_age (float): age (height) of graft node
         
         Optional keyword arguements:
-            min_edge_lenth (float): minimum allowable edge/branch length
+            min_edge_length (float): minimum allowable edge/branch length
+            tree_units (str): 'substitutions' or 'dated'
         
         Returns:     
            None
     """
     
-    subtree.calc_node_ages(ultrametricity_precision=False)
+    calc_consistent_node_ages(subtree, tree_units=tree_units)
     subtree_root = subtree.seed_node
     subtree_height = subtree_root.age
         
@@ -74,7 +76,7 @@ def regraft_subtree(subtree,graft_node,graft_node_age,min_edge_length=0.0):
         subtree_root.edge.length = min_edge_length
     graft_node.add_child(subtree_root)
 
-def add_deep_root(tree,reroot=True):
+def add_deep_root(tree,reroot=True,min_root_height=None,tree_units=TREE_UNITS_SUBSTITUTIONS):
     
     """
     
@@ -84,22 +86,28 @@ def add_deep_root(tree,reroot=True):
            tree (dendropy.Tree): input tree
            
         Returns:     
-            new_tree (dendropy.Node): deep rooted tree
+            new_tree (dendropy.Tree): deep rooted tree
     """
     
+    calc_consistent_node_ages(tree, tree_units=tree_units)
+    curr_root = tree.seed_node
+    curr_root_age = float(curr_root.age) if getattr(curr_root, "age", None) is not None else 0.0
+    stem_target = max(curr_root_age * 2.0 + 1e-3, 1.0)
+    if min_root_height is not None:
+        stem_target = max(stem_target, float(min_root_height) * 1.5 + 1e-3)
+
     new_tree = dendropy.Tree(taxon_namespace=tree.taxon_namespace)
     dummy = new_tree.seed_node.new_child() # dummy node above new root
-    dummy.edge.length = 1
-    curr_root = tree.seed_node # get_root_node(tree)
+    dummy.edge.length = stem_target
+    curr_root.edge.length = max(stem_target - curr_root_age, 1e-3)
     new_tree.seed_node.add_child(curr_root)
     
     if reroot:
-        new_root = new_tree.seed_node #get_root_node(new_tree)
+        new_root = new_tree.seed_node
         new_tree.reroot_at_node(new_root, update_bipartitions=False)    
     
-    # Add taxon label for dummy node
-    new_tree.taxon_namespace.add_taxon(dendropy.Taxon("dummy"))
-    dummy.taxon = new_tree.taxon_namespace.get_taxon("dummy")
+    # Reuse or add taxon label for dummy node without duplicating in shared namespace
+    dummy.taxon = new_tree.taxon_namespace.require_taxon(label="dummy")
     
     return new_tree
 

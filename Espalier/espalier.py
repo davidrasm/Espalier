@@ -98,8 +98,11 @@ def spr(tree1,tree2):
 @click.option('--temp_dir', default='temp-{date:%Y-%m-%d_%H:%M:%S}/'.format(date=datetime.datetime.now()), help='Directory to store temp output')
 @click.option('--raxml_path', default='raxml-ng', help='Path to RAxML-NG executable')
 @click.option('--lsd_path', default='lsd', help='Path to LSD executable')
+@click.option('--tree_units', default='substitutions', type=click.Choice(['substitutions', 'dated', 'divergence', 'time', 'generations']), help='Units of input tree branch lengths (substitutions or dated)')
+@click.option('--beam_width', default=256, type=int, help='Max partial trees retained per MAF level')
+@click.option('--max_search_nodes', default=25000, type=int, help='Max search nodes evaluated before greedy completion')
 #@click.option('--prior_gamma', default=0.0, help='Exponential decay rate for likelihood contribution from external sites')
-def reconcile(tree1,tree2,seq_file,file_out,lbr,best,temp_dir,raxml_path,lsd_path):
+def reconcile(tree1,tree2,seq_file,file_out,lbr,best,temp_dir,raxml_path,lsd_path,tree_units,beam_width,max_search_nodes):
     
     """
         Reconcile two discordant trees through their maximum agreement forest (MAF). Tree files should be in Newick format and rooted.
@@ -116,17 +119,26 @@ def reconcile(tree1,tree2,seq_file,file_out,lbr,best,temp_dir,raxml_path,lsd_pat
     """
     
     # Set up temp dir for temp tree output
-    if not os.path.isdir(temp_dir):
-        os.mkdir(temp_dir)
+    os.makedirs(temp_dir, exist_ok=True)
 
     # Initialize Espalier objects
-    raxml = RAxMLRunner(raxml_path='raxml-ng',lsd_path='lsd',temp_dir=temp_dir)
-    reconciler = Reconciler(raxml,lower_bound_ratio=lbr,prior_gamma=0.0,temp_dir=temp_dir)
+    raxml = RAxMLRunner(raxml_path=raxml_path,lsd_path=lsd_path,temp_dir=temp_dir)
+    reconciler = Reconciler(
+        raxml,
+        lower_bound_ratio=lbr,
+        prior_gamma=0.0,
+        temp_dir=temp_dir,
+        tree_units=tree_units,
+        beam_width=beam_width,
+        max_search_nodes=max_search_nodes,
+    )
 
     # Read in trees
     taxa = dendropy.TaxonNamespace()
-    tree1 = dendropy.Tree.get(file=open(tree1, 'r'), schema="newick", rooting="default-rooted", taxon_namespace=taxa)
-    tree2 = dendropy.Tree.get(file=open(tree2, 'r'), schema="newick", rooting="default-rooted", taxon_namespace=taxa)
+    with open(tree1, 'r') as fh1:
+        tree1 = dendropy.Tree.get(file=fh1, schema="newick", rooting="default-rooted", taxon_namespace=taxa, preserve_underscores=True)
+    with open(tree2, 'r') as fh2:
+        tree2 = dendropy.Tree.get(file=fh2, schema="newick", rooting="default-rooted", taxon_namespace=taxa, preserve_underscores=True)
     
     # Reconcile trees through their MAF
     forest = get_maf_4cut(tree1,tree2)

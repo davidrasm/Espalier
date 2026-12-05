@@ -13,6 +13,8 @@
 import numpy as np
 import logging
 
+from Espalier.Utils import resolve_rng
+
 def viterbi(tree_trellis, trans_probs, like_array):
     
     """
@@ -91,7 +93,7 @@ def _norm_log_probs(log_probs):
     norm_probs = probs / np.sum(probs)
     return norm_probs
 
-def forward_back(tree_trellis, trans_probs, like_array):
+def forward_back(tree_trellis, trans_probs, like_array, rng=None):
     
     """
         
@@ -103,11 +105,14 @@ def forward_back(tree_trellis, trans_probs, like_array):
            tree_trellis (list): list of TreeLists containting candidate tree states for each genomic region
            trans_probs (3D array-like): transition probabilities where entry n,i,j contains prob of transitioning from tree i in region n-1 to tree j in region n
            like_array (2D array-like): sequence likelihoods where entry n,i gives likelihood of sequence data in region n given tree i  
+           rng (numpy.random.Generator): generator used to sample states. Defaults to the
+               seeded generator from Utils so a sampled path is reproducible.
            
         Returns:     
            tree_path (list): sampled tree path
     """
     
+    rng = resolve_rng(rng)
     
     segments = len(tree_trellis)
     tree_states = [len(trees) for trees in tree_trellis]
@@ -143,7 +148,7 @@ def forward_back(tree_trellis, trans_probs, like_array):
     
     # Randomly sample state/tree for final loc proportional to probs" 
     final_probs = state_probs[-1][:tree_states[-1]]
-    chosen_st = np.random.choice(list(range(tree_states[-1])),1,p=final_probs)[0]
+    chosen_st = rng.choice(list(range(tree_states[-1])),1,p=final_probs)[0]
     opt = []
     opt.append(chosen_st)
  
@@ -157,7 +162,7 @@ def forward_back(tree_trellis, trans_probs, like_array):
         for st in range(tree_states[loc]):
             weights.append(state_probs[loc][st] * trans_probs[loc+1][st][previous]) # did we ever check indexing here?
         W = weights / np.sum(weights)
-        k = np.random.choice(list(range(tree_states[loc])),1,p=W)[0]
+        k = rng.choice(list(range(tree_states[loc])),1,p=W)[0]
         tprob = trans_probs[loc+1][k][previous]
         previous = k
         back_prob += like_array[loc][previous] + np.log(tprob)

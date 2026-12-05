@@ -10,6 +10,7 @@
 ##
 ############################
 
+import math
 import tskit
 import numpy as np
 import pandas as pd
@@ -17,6 +18,12 @@ import copy
 import logging
 
 from Espalier.ARGNodeTypes import RECOMBINANT_FLAG, SAMPLE_FLAG, is_recombinant
+from Espalier.TreeTime import (
+    TREE_UNITS_SUBSTITUTIONS,
+    calc_consistent_node_ages,
+    default_time_epsilon,
+    normalize_tree_units,
+)
 
 RECOMB_FLAG = RECOMBINANT_FLAG
 
@@ -39,7 +46,7 @@ def _sort_nodes_df(node_df):
     sorted_df.drop(columns=["_metadata_sort_key"], inplace=True)
     return sorted_df
 
-def convert(tree_path,tree_intervals,run_deep_checks=False):
+def convert(tree_path, tree_intervals, run_deep_checks=False, tree_units=TREE_UNITS_SUBSTITUTIONS):
     
     """
         Main conversion routine for converting tree_path with recombination events into tskit TreeSequence.
@@ -71,8 +78,14 @@ def convert(tree_path,tree_intervals,run_deep_checks=False):
     right_pos = tree_intervals[0][1]
     total_length = tree_intervals[-1][-1]
     
+    mode = normalize_tree_units(tree_units)
+    clade_id_map = {}
+    uid_bitmasks = {}
+
     # Convert tree to node and edge dataframes
-    merged_node_df, tree = tree2nodesdf(tree)
+    merged_node_df, tree = tree2nodesdf(
+        tree, tree_units=mode, clade_id_map=clade_id_map, uid_bitmasks=uid_bitmasks
+    )
     # Use Python int conversion to handle arbitrarily large bitmasks
     id_dict = dict(zip([int(x) for x in merged_node_df['unique_id']], merged_node_df.index))
     merged_edge_df = tree2edgedf(tree,left_pos,right_pos,id_dict)
@@ -87,7 +100,13 @@ def convert(tree_path,tree_intervals,run_deep_checks=False):
         right_pos = tree_intervals[loc][1] #ts.first().interval.right
         
         # Get node df for next tree and merge node tables
-        next_node_df, tree = tree2nodesdf(tree, prev_node_df=merged_node_df)
+        next_node_df, tree = tree2nodesdf(
+            tree,
+            prev_node_df=merged_node_df,
+            tree_units=mode,
+            clade_id_map=clade_id_map,
+            uid_bitmasks=uid_bitmasks,
+        )
         merged_node_df = pd.concat([merged_node_df, next_node_df], ignore_index=True)
         merged_node_df.drop_duplicates(ignore_index=True,inplace=True)
         merged_node_df = _sort_nodes_df(merged_node_df)
@@ -430,70 +449,148 @@ def preorder_check(edges_df,nodes_df,tip_count):
         
     return nodes_df, edges_df
 
-def tree2nodesdf(tree, prev_node_df=pd.DataFrame()):
+def tree2nodesdf(
+    tree,
+    prev_node_df=pd.DataFrame(),
+    tree_units=TREE_UNITS_SUBSTITUTIONS,
+    clade_id_map=None,
+    uid_bitmasks=None,
+):
 
     """
         Converts tree into nodes dataframe compatible with ts.tables.nodes.
-        Unique node ids are assigned to each node based on edge_bitmasks for coalescent nodes 
-        or a cumulative negative counter for recombination events.
-        Also checks if unique id already exists in previous nodes_df
-        If it does, checks node height equality and assigns new unique id to nodes with different heights
+        Coalescent nodes are matched across adjacent segments first by exact
+        ``(split_bitmask, age)`` and second (for ancestral coalescent events above
+        a recombination/reassortment whose descendant set changed by the moved
+        subtree) by exact coalescent timestamp among unused, taxon-overlapping
+        coalescent nodes. Within-tree collisions and disjoint-clade merges are
+        never permitted.
     """
     
     # Collect rows first to avoid concat-on-empty warnings and then build the DataFrame once
     node_rows = []
     
-    # Encode bipartitions -- used fo unique node ids
+    # Encode bipartitions -- used for unique node ids
     tree.encode_bipartitions(suppress_unifurcations=False)
     
-    # Calculate node ages in tree
-    tree.calc_node_ages(ultrametricity_precision=False)
+    # Calculate chronologically consistent node ages (preserving dated tip ages when dated)
+    calc_consistent_node_ages(tree, tree_units=tree_units)
     
-    # Set negative counter for unique recombination node ids
+    # Set negative counter for unique recombination node ids and collision-free fresh IDs
+    min_fresh_uid = 1 << max(1, len(tree.taxon_namespace) + 1)
     if not prev_node_df.empty:
-        min_id = prev_node_df.unique_id.min()
-        if min_id < 0:
-            recomb_id = min_id - 1    
-        else:
-            recomb_id = -1           
+        min_id = int(prev_node_df['unique_id'].min())
+        recomb_id = min_id - 1 if min_id < 0 else -1
+        next_fresh_uid = max(int(prev_node_df['unique_id'].max()), min_fresh_uid) + 1
+        prev_sample_times = {
+            int(uid): float(t)
+            for uid, flg, t in zip(
+                prev_node_df['unique_id'], prev_node_df['flags'], prev_node_df['time']
+            )
+            if int(flg) & SAMPLE_FLAG
+        }
+        prev_uid_times = {
+            int(uid): float(t)
+            for uid, t in zip(prev_node_df['unique_id'], prev_node_df['time'])
+        }
+        prev_coal_by_time = {}
+        for uid, flg, t in zip(
+            prev_node_df['unique_id'], prev_node_df['flags'], prev_node_df['time']
+        ):
+            if int(flg) == 0:
+                prev_coal_by_time.setdefault(float(t), []).append(int(uid))
     else:
         recomb_id = -1
+        next_fresh_uid = min_fresh_uid + 1
+        prev_sample_times = {}
+        prev_uid_times = {}
+        prev_coal_by_time = {}
+
+    if clade_id_map is None:
+        clade_id_map = {}
+    if uid_bitmasks is None:
+        uid_bitmasks = {}
+    used_in_this_tree = set()
     
     # Process each node in reverse chronological order
     for node in tree.ageorder_node_iter():
         
         children = list(node.child_nodes())
-        unique_id = node.edge.split_bitmask
+        bitmask = int(node.edge.split_bitmask)
+        age = float(node.age)
 
         if len(children) == 0: # node is a sampled tip
             flags = SAMPLE_FLAG
             metadata = str(node.taxon.label)
-            node_rows.append({'flags':flags, 'time':node.age, 'population':-1, 'metadata':metadata, 'unique_id':unique_id})
-            node.unique_id = unique_id
+            if bitmask in prev_sample_times:
+                age = prev_sample_times[bitmask]
+                node.age = age
+            node_rows.append({'flags':flags, 'time':age, 'population':-1, 'metadata':metadata, 'unique_id':bitmask})
+            node.unique_id = bitmask
+            used_in_this_tree.add(bitmask)
         elif len(children) == 1: # node is recombination event
             flags = RECOMB_FLAG # recomb_flag
-            node_rows.append({'flags':flags, 'time':node.age, 'population':-1, 'metadata':None, 'unique_id':recomb_id})
+            node_rows.append({'flags':flags, 'time':age, 'population':-1, 'metadata':None, 'unique_id':recomb_id})
             node.unique_id = recomb_id
+            used_in_this_tree.add(recomb_id)
             recomb_id -= 1 # decrement recombinant node unique id counter
         else: # Coalescent node
             flags = 0
-            if not prev_node_df.empty:
+            clade_key = (bitmask, age)
+            matched_uid = None
+
+            if clade_key in clade_id_map and clade_id_map[clade_key] not in used_in_this_tree:
+                matched_uid = clade_id_map[clade_key]
+            elif (
+                bitmask in prev_uid_times
+                and math.isclose(prev_uid_times[bitmask], age, rel_tol=1e-9, abs_tol=1e-12)
+                and bitmask not in used_in_this_tree
+            ):
+                matched_uid = bitmask
+                age = prev_uid_times[bitmask]
+                node.age = age
+            elif age > 0.0 and prev_coal_by_time:
+                # Ancestral coalescent events above a recombination share the same
+                # coalescent timestamp (up to ~1e-11 floating-point roundoff from
+                # branch-length subtraction/re-summation) even though their clade
+                # bitmask differs by the moved subtree. Match only against unused
+                # coalescent nodes whose descendant taxa overlap (highest Jaccard).
+                best_score = (0.0, 0)
+                matched_time = None
+                for prev_t, cand_uids in prev_coal_by_time.items():
+                    if not math.isclose(prev_t, age, rel_tol=1e-9, abs_tol=1e-12):
+                        continue
+                    for cand_uid in cand_uids:
+                        if cand_uid in used_in_this_tree:
+                            continue
+                        cand_mask = uid_bitmasks.get(cand_uid, cand_uid if cand_uid < min_fresh_uid else 0)
+                        overlap = (cand_mask & bitmask).bit_count()
+                        if overlap == 0:
+                            continue
+                        union = (cand_mask | bitmask).bit_count()
+                        score = (overlap / union if union else 0.0, overlap)
+                        if score > best_score:
+                            best_score = score
+                            matched_uid = cand_uid
+                            matched_time = prev_t
+                if matched_uid is not None and matched_time is not None:
+                    age = matched_time
+                    node.age = age
+
+            if matched_uid is not None:
+                unique_id = matched_uid
+            elif bitmask not in prev_uid_times and bitmask not in used_in_this_tree:
+                unique_id = bitmask
+            else:
+                unique_id = next_fresh_uid
+                next_fresh_uid += 1
+
+            clade_id_map[clade_key] = unique_id
+            uid_bitmasks[unique_id] = uid_bitmasks.get(unique_id, 0) | bitmask
+            prev_uid_times[unique_id] = age
+            used_in_this_tree.add(unique_id)
                 
-                # Check if duplicate node with same unique_id but different coal time exists
-                duplicate = prev_node_df.loc[prev_node_df['unique_id'] == unique_id]
-                if not duplicate.empty:
-                    if duplicate.iloc[0].time != node.age:
-                        # Assign new unique id for duplicate nodes with different coal times
-                        max_unique_id = prev_node_df.unique_id.max()
-                        unique_id = int(max_unique_id + unique_id)
-                        
-                # Check if coal event with same time exists
-                # TODO: Check if this causes problem if a coal event with the same time exists but is not topologically equivalent
-                coal_time_duplicates = prev_node_df[(prev_node_df['flags']==0) & (prev_node_df['time']==node.age)]
-                if not coal_time_duplicates.empty:
-                    unique_id = coal_time_duplicates.iloc[0].unique_id
-                
-            node_rows.append({'flags':flags, 'time':node.age, 'population':-1, 'metadata':None, 'unique_id':unique_id})
+            node_rows.append({'flags':flags, 'time':age, 'population':-1, 'metadata':None, 'unique_id':unique_id})
             node.unique_id = unique_id
 
     nodes_df = pd.DataFrame(node_rows, columns=['flags', 'time', 'population', 'metadata','unique_id'])
@@ -596,76 +693,72 @@ def check_time_constraints(edge_df,node_df):
             print("WARNING: child node time is greater than parent node time for child " + str(child) + " and parent " + str(parent))
 
 
-def fix_time_constraints(edge_df, node_df, epsilon=1e-6):
+def fix_time_constraints(edge_df, node_df, epsilon=None):
     """
-        Fix time constraint violations by adjusting parent node times.
+        Fix time constraint violations by adjusting parent node times while keeping
+        paired recombinant parents synchronized at identical timestamps.
         tskit requires that time[parent] > time[child] for all edges.
-
-        Uses a bottom-up approach: for each node, ensure its time is greater
-        than all its children's times. Process in order of current time to
-        handle cascading fixes properly.
-
-        Parameters:
-            edge_df: DataFrame with edge information
-            node_df: DataFrame with node information
-            epsilon: Minimum time difference between parent and child
-
-        Returns:
-            node_df: DataFrame with corrected node times
     """
 
-    # Reset index to ensure sequential integer indexing
-    node_df = node_df.reset_index(drop=True)
+    node_df = node_df.reset_index(drop=True).copy()
+    times = node_df['time'].to_numpy(dtype=float, copy=True)
+    flags = node_df['flags'].to_numpy(dtype=np.int64, copy=False)
+    eps = default_time_epsilon(times) if epsilon is None else float(epsilon)
 
-    # Build a mapping of parent -> list of children
     parent_to_children = {}
-    for index, row in edge_df.iterrows():
-        parent = int(row['parent'])
-        child = int(row['child'])
-        if parent not in parent_to_children:
-            parent_to_children[parent] = []
-        if child not in parent_to_children[parent]:
-            parent_to_children[parent].append(child)
+    child_to_recomb_parents = {}
+    for parent, child in zip(edge_df['parent'], edge_df['child']):
+        parent = int(parent)
+        child = int(child)
+        parent_to_children.setdefault(parent, set()).add(child)
+        if is_recombinant(int(flags[parent])):
+            child_to_recomb_parents.setdefault(child, set()).add(parent)
+
+    twin_of = {}
+    for rec_parents in child_to_recomb_parents.values():
+        if len(rec_parents) == 2:
+            p1, p2 = sorted(rec_parents)
+            twin_of[p1] = p2
+            twin_of[p2] = p1
 
     total_fixes = 0
-    max_iterations = 200  # Increased limit
+    max_iterations = 200
+    iteration = 0
 
     for iteration in range(max_iterations):
         violations_fixed = 0
-
-        # Process nodes in order of time (lowest/youngest first)
-        # This ensures children are processed before parents
-        node_order = node_df['time'].argsort().values
+        node_order = np.argsort(times, kind="mergesort")
 
         for node_idx in node_order:
             node_idx = int(node_idx)
-            if node_idx not in parent_to_children:
-                continue  # Leaf node, no children
+            children = parent_to_children.get(node_idx)
+            if not children:
+                continue
 
-            children = parent_to_children[node_idx]
-            parent_time = node_df.iloc[node_idx]['time']
-
-            # Find the maximum child time
-            max_child_time = max(node_df.iloc[c]['time'] for c in children)
-
-            if parent_time <= max_child_time:
-                # Fix by moving parent time above max child time
-                new_parent_time = max_child_time + epsilon
-                node_df.iloc[node_idx, node_df.columns.get_loc('time')] = new_parent_time
+            max_child_time = max(times[c] for c in children)
+            if times[node_idx] <= max_child_time:
+                new_parent_time = max_child_time + eps
+                twin = twin_of.get(node_idx)
+                if twin is not None:
+                    synced = max(new_parent_time, times[twin])
+                    times[node_idx] = synced
+                    times[twin] = synced
+                else:
+                    times[node_idx] = new_parent_time
                 violations_fixed += 1
                 total_fixes += 1
 
         if violations_fixed == 0:
             break
 
-    if iteration == max_iterations - 1:
+    if violations_fixed > 0:
         logging.warning(f"Reached max iterations ({max_iterations}) while fixing time constraints. Some violations may remain.")
-        # Last resort: ensure strict ordering by sorting and adding epsilon offsets
-        unique_times = sorted(node_df['time'].unique())
-        time_map = {t: i * epsilon for i, t in enumerate(unique_times)}
-        node_df['time'] = node_df['time'].map(time_map)
+        unique_times = sorted(set(times.tolist()))
+        time_map = {t: i * eps for i, t in enumerate(unique_times)}
+        times = np.array([time_map[t] for t in times], dtype=float)
         logging.info("Applied strict time ordering as fallback")
 
+    node_df['time'] = times
     if total_fixes > 0:
         logging.info(f"Fixed {total_fixes} time constraint violations in {iteration + 1} iteration(s)")
 
@@ -782,36 +875,3 @@ def resort_dfs(tip_count, nodes_df, edges_df):
         edges_df.loc[index,'child'] = id_dict[row.child]
     
     return nodes_df, edges_df
-
-def merged_overlapping_edges(edges_df):
-    
-    """
-        Check for and merge overlapping edges
-        This just sets overlapping edges to have same left/right
-        Still need to drop duplicates to revome redundant info
-        
-        TODO: Not currently used -- can remove in future
-    """
-    
-    for index, edge in edges_df.iterrows():
-        parent = edge['parent']
-        child = edge['child']
-        equiv_edges = edges_df.index[(edges_df['parent'] == parent) & (edges_df['child'] == child)]
-        for equiv_idx in equiv_edges:
-            if equiv_idx != index:
-                "Check for overlap"                     
-                if edges_df.at[index,'left'] <= edges_df.at[equiv_idx,'left']:
-                    left_idx = index
-                    right_idx = equiv_idx
-                else:
-                    left_idx = equiv_idx
-                    right_idx = index
-                if edges_df.at[left_idx,'right'] > edges_df.at[right_idx,'left']: # if overlap
-                    "Set left/right same for both edges so one will be dropped as a duplicate"
-                    #edges_df.loc[left_idx,'left'] = edges_df.at[left_idx,'left']
-                    edges_df.loc[right_idx,'left'] = edges_df.at[left_idx,'left']
-                    max_right = max(edges_df.at[left_idx,'right'], edges_df.at[right_idx,'right'])
-                    edges_df.loc[left_idx,'right'] = max_right
-                    edges_df.loc[right_idx,'right'] = max_right
-                    
-    return edges_df

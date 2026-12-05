@@ -37,6 +37,59 @@ def test_build_boundary_rate_map_creates_boundary_only_hotspots():
     assert list(rate_map.rate) == [0.0, 0.1, 0.0, 0.1, 0.0]
 
 
+def test_build_boundary_rate_map_handles_length_one_segments():
+    """
+        A length-1 segment puts the next boundary at the previous hotspot end. The map
+        must stay strictly increasing rather than duplicating that coordinate.
+    """
+
+    rate_map = build_boundary_rate_map(
+        [400, 1, 300],
+        [0, 1],
+        boundary_rate=0.1,
+        background_rate=0.0,
+    )
+
+    positions = list(rate_map.position)
+    assert positions == sorted(positions)
+    assert len(positions) == len(set(positions))
+    assert positions[0] == 0.0
+    assert positions[-1] == 701.0
+    assert 400.0 in positions
+    assert any(rate > 0 for rate in rate_map.rate)
+
+
+def test_truth_manifest_includes_topology_visible_rate_calibration():
+    dataset = simulate_stochastic_benchmark(
+        [400, 300, 250],
+        [0, 1],
+        sample_size=16,
+        population_size=10_000,
+        mutation_rate=5e-3,
+        boundary_rate=1e-4,
+        random_seed=97,
+        num_replicates=1,
+    ).replicates[0]
+
+    truth = dataset.truth_manifest()
+    full_events = truth["full_arg_recombination_events"]
+    visible_events = truth["topology_visible_segment_set_event_count"]
+
+    assert full_events == 16
+    assert 0 <= visible_events <= full_events
+    assert visible_events == truth["topology_visible_maf_event_cluster_count"]
+    assert truth["topology_visible_event_fraction"] == pytest.approx(
+        visible_events / full_events
+    )
+    assert truth["topology_visible_boundary_rate"] == pytest.approx(
+        truth["boundary_rate"] * visible_events / full_events
+    )
+    # Topology-visible counts stay below the full ARG count on this replicate.
+    assert visible_events < full_events
+
+
+
+
 def test_exact_fixture_matches_requested_boundary_pattern(tmp_path):
     dataset = simulate_exact_fixture(
         [400, 300, 250],

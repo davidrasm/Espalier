@@ -11,14 +11,41 @@
 ############################
 
 import dendropy
+import numpy as np
 from Bio import AlignIO
 from Bio import SeqIO
 from Bio.SeqRecord import SeqRecord
 from dendropy.calculate import treecompare
+from Espalier.TreeTime import reroot_at_midpoint_preserving_taxa
 
 """
     Helper functions for running Espalier
 """
+
+DEFAULT_SEED = 12345
+
+
+def resolve_rng(rng=None):
+
+    """
+        Return a numpy Generator for the stochastic steps of ARG reconstruction.
+
+        Tree path sampling and recombination node placement both draw random numbers,
+        and those draws feed structural decisions downstream, so relying on the global
+        numpy generator makes event counts and rate estimates differ between runs on
+        identical input. Passing None yields a generator seeded with DEFAULT_SEED, so
+        results are reproducible unless a caller supplies its own generator or seed.
+
+        Callers that draw repeatedly should resolve once and pass the generator down,
+        rather than resolving per draw, which would restart the stream each time.
+    """
+
+    if isinstance(rng, np.random.Generator):
+        return rng
+    if rng is None:
+        return np.random.default_rng(DEFAULT_SEED)
+    return np.random.default_rng(rng)
+
 
 def write_tip_dates(tree_file,date_file):
     
@@ -151,7 +178,7 @@ def get_consensus_tree(tree_list,root=True):
     consensus = trees.maximum_product_of_split_support_tree()
     #print("\nTree {} maximizes the product of split support (log product = {}): {}".format(trees.index(mcct), mcct.log_product_of_split_support, mcct))
     if not consensus.is_rooted and root:
-        consensus.reroot_at_midpoint()
+        reroot_at_midpoint_preserving_taxa(consensus)
     
     return consensus 
     

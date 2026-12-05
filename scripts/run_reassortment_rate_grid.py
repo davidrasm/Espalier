@@ -37,6 +37,7 @@ from Espalier.ReassortmentSim import (
     DEFAULT_FLU_FIXTURE_DIR,
     DEFAULT_GENERATION_TIME_DAYS,
     SIMULATION_PROFILE_FLU_CALIBRATED,
+    SIMULATION_PROFILE_SIMPLE,
     build_boundary_rate_map,
     annual_rate_to_generation_rate,
     generation_rate_to_annual_rate,
@@ -192,16 +193,20 @@ def _boundary_metrics(true_boundaries: Iterable[int], inferred_breakpoints: Opti
 def _rate_metrics(
     inferred_rate_native: Optional[float],
     expected_rate_native: float,
+    *,
+    key_prefix: str = "expected_native",
 ) -> Dict[str, Optional[float]]:
-    if inferred_rate_native is None or expected_rate_native <= 0:
+    ratio_key = f"rate_ratio_vs_{key_prefix}"
+    log_key = f"rate_log_error_vs_{key_prefix}"
+    if inferred_rate_native is None or expected_rate_native is None or expected_rate_native <= 0:
         return {
-            "rate_ratio_vs_expected_native": None,
-            "rate_log_error_vs_expected_native": None,
+            ratio_key: None,
+            log_key: None,
         }
     ratio = inferred_rate_native / expected_rate_native
     return {
-        "rate_ratio_vs_expected_native": ratio,
-        "rate_log_error_vs_expected_native": abs(math.log(ratio)),
+        ratio_key: ratio,
+        log_key: abs(math.log(ratio)),
     }
 
 
@@ -262,6 +267,8 @@ def _build_run_command(
         raxml_path,
         "--generation-time-days",
         str(generation_time_days),
+        "--tree-time-unit",
+        "generations",
     ]
     if use_modern_converter:
         command.append("--use-modern-converter")
@@ -284,11 +291,10 @@ def _load_existing_result(result_path: Path) -> Optional[Dict[str, object]]:
 
 def _select_analysis_output_dir(output_base: Path) -> Path:
     output_dirs = sorted(output_base.glob("arg_output_*"))
-    if len(output_dirs) != 1:
-        raise RuntimeError(
-            f"Expected exactly one analysis output directory in {output_base}, found {len(output_dirs)}"
-        )
-    return output_dirs[0]
+    if not output_dirs:
+        raise RuntimeError(f"Expected an analysis output directory in {output_base}, found none")
+    # Prefer the newest timestamped directory when retries leave more than one behind.
+    return output_dirs[-1]
 
 
 def _combination_seed(base_seed: int, sample_size: int, boundary_rate: float, replicate_index: int) -> int:
@@ -343,6 +349,9 @@ def _run_single_replicate(
     input_tree_dir = replicate_root / "input_trees"
     analysis_base = replicate_root / "analysis"
     analysis_log_path = replicate_root / "analysis.log"
+    if force and analysis_base.exists():
+        shutil.rmtree(analysis_base)
+    analysis_base.mkdir(parents=True, exist_ok=True)
 
     expected_rate_per_site = _mean_genome_wide_rate_per_site(
         segment_lengths,
@@ -429,7 +438,10 @@ def _run_single_replicate(
         rate_units = diagnostics.get("rate_units")
         estimate_source = diagnostics.get("estimate_source")
         estimate_status = diagnostics.get("estimate_status")
-        calibration_usable = estimate_source == "opt_mle" and estimate_status == "interior"
+        calibration_usable = (
+            estimate_source in {"opt_mle", "segment_set_moment"}
+            and estimate_status == "interior"
+        )
         inferred_boundary_rate_generation = (
             inferred_rate_native if rate_units == "per_boundary_per_generation" else None
         )
@@ -438,6 +450,17 @@ def _run_single_replicate(
             if inferred_boundary_rate_generation is not None
             else None
         )
+        visible_truth = dataset.topology_visible_truth()
+        inferred_segment_set_events = diagnostics.get("rate_event_count")
+        if inferred_segment_set_events is None:
+            inferred_segment_set_events = diagnostics.get("segment_set_event_count")
+        visible_events = visible_truth["topology_visible_segment_set_event_count"]
+        segment_set_event_count_error = (
+            abs(int(inferred_segment_set_events) - int(visible_events))
+            if inferred_segment_set_events is not None
+            else None
+        )
+        usable_rate = inferred_boundary_rate_generation if calibration_usable else None
         result = {
             "status": "completed",
             "success": True,
@@ -455,6 +478,17 @@ def _run_single_replicate(
             "selected_topology_changed_boundary_positions": list(
                 dataset.selected_topology_changed_boundary_positions
             ),
+            "full_arg_recombination_events": visible_truth["full_arg_recombination_events"],
+            "topology_visible_maf_event_cluster_count": visible_truth[
+                "topology_visible_maf_event_cluster_count"
+            ],
+            "topology_visible_segment_set_event_count": visible_events,
+            "topology_visible_event_fraction": visible_truth["topology_visible_event_fraction"],
+            "topology_visible_boundary_rate_per_generation": visible_truth[
+                "topology_visible_boundary_rate"
+            ],
+            "inferred_segment_set_event_count": inferred_segment_set_events,
+            "segment_set_event_count_error": segment_set_event_count_error,
             "expected_mean_rate_per_site": expected_rate_per_site,
             "expected_boundary_rate_per_generation": boundary_rate_generation,
             "expected_boundary_rate_per_year": generation_rate_to_annual_rate(
@@ -490,9 +524,11 @@ def _run_single_replicate(
             "n_recomb_events": summary.get("n_recomb_events"),
             **boundary_metrics,
             **topology_boundary_metrics,
+            **_rate_metrics(usable_rate, boundary_rate_generation),
             **_rate_metrics(
-                inferred_boundary_rate_generation if calibration_usable else None,
-                boundary_rate_generation,
+                usable_rate,
+                float(visible_truth["topology_visible_boundary_rate"] or 0.0),
+                key_prefix="topology_visible",
             ),
         }
     except subprocess.CalledProcessError as exc:
@@ -730,6 +766,30 @@ def _summarize_results(results: Sequence[Dict[str, object]]) -> Dict[str, object
             "mean_rate_log_error_vs_expected_native": _safe_mean(
                 [result.get("rate_log_error_vs_expected_native") for result in calibration_successes]
             ),
+            "mean_full_arg_recombination_events": _safe_mean(
+                [result.get("full_arg_recombination_events") for result in successes]
+            ),
+            "mean_topology_visible_segment_set_event_count": _safe_mean(
+                [result.get("topology_visible_segment_set_event_count") for result in successes]
+            ),
+            "mean_inferred_segment_set_event_count": _safe_mean(
+                [result.get("inferred_segment_set_event_count") for result in successes]
+            ),
+            "mean_segment_set_event_count_error": _safe_mean(
+                [result.get("segment_set_event_count_error") for result in successes]
+            ),
+            "mean_topology_visible_event_fraction": _safe_mean(
+                [result.get("topology_visible_event_fraction") for result in successes]
+            ),
+            "mean_topology_visible_boundary_rate_per_generation": _safe_mean(
+                [result.get("topology_visible_boundary_rate_per_generation") for result in successes]
+            ),
+            "mean_rate_ratio_vs_topology_visible": _safe_mean(
+                [result.get("rate_ratio_vs_topology_visible") for result in calibration_successes]
+            ),
+            "mean_rate_log_error_vs_topology_visible": _safe_mean(
+                [result.get("rate_log_error_vs_topology_visible") for result in calibration_successes]
+            ),
         }
         frequency_mle_rate = _boundary_frequency_rate_mle(
             treatment_summary["inferred_selected_boundary_frequency"],
@@ -901,6 +961,13 @@ def parse_args() -> argparse.Namespace:
         help="Disable the modern TreeSequence converter for EM output",
     )
     parser.add_argument(
+        "--simulation-profile",
+        type=str,
+        choices=[SIMULATION_PROFILE_SIMPLE, SIMULATION_PROFILE_FLU_CALIBRATED],
+        default=SIMULATION_PROFILE_FLU_CALIBRATED,
+        help="Simulation profile for ancestry/mutation (default: flu_calibrated)",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="Rerun replicates even if result.json already exists",
@@ -942,7 +1009,7 @@ def main() -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     benchmark_config = {
-        "simulation_profile": SIMULATION_PROFILE_FLU_CALIBRATED,
+        "simulation_profile": args.simulation_profile,
         "segment_lengths": segment_lengths,
         "selected_boundary_indexes": selected_boundary_indexes,
         "selected_boundary_positions": [
@@ -999,7 +1066,7 @@ def main() -> int:
                 timeout_seconds=args.timeout_seconds,
                 rec_rate_upper_generation=rec_rate_upper_generation,
                 force=args.force,
-                simulation_profile=SIMULATION_PROFILE_FLU_CALIBRATED,
+                simulation_profile=args.simulation_profile,
                 generation_time_days=args.generation_time_days,
                 flu_fixture_dir=args.flu_fixture_dir,
             )
