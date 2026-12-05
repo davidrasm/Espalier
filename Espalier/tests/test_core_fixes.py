@@ -446,3 +446,57 @@ def test_reconciler_does_not_retain_parent_chain_references(tmp_path):
     sampled = reconciler(ref, alt, maf, str(seq_file))
     assert sampled
     assert all(node.parent is None for node in sampled)
+
+
+def test_pareto_beam_preserves_parsimonious_hull_endpoints():
+    from Espalier.Reconciler import ReconciledTree, select_pareto_beam
+
+    # Many noisy high-alt_steps trees with tiny +0.05 gains must not evict the k=0 or elbow k=1 trees.
+    candidates = [
+        ReconciledTree(like=-100.0, alt_steps=0),
+        ReconciledTree(like=-90.0, alt_steps=1),   # strong elbow (+10 logL for 1 SPR)
+        ReconciledTree(like=-89.9, alt_steps=2),
+        ReconciledTree(like=-89.8, alt_steps=3),
+        ReconciledTree(like=-89.7, alt_steps=4),
+        ReconciledTree(like=-89.6, alt_steps=5),
+        ReconciledTree(like=-95.0, alt_steps=4),   # strictly dominated by k=1
+    ]
+    selected = select_pareto_beam(candidates, beam_width=3)
+    kept_k = {nd.alt_steps for nd in selected}
+    assert {0, 1, 5} == kept_k
+
+
+def test_min_alt_logl_gain_collapses_weak_polytomy_splits(tmp_path):
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D"])
+    ref = _tree("((A:0.1,B:0.1):0.2,(C:0.1,D:0.1):0.2);", ns)
+    alt = _tree("((A:0.1,C:0.1):0.2,(B:0.1,D:0.1):0.2);", ns)
+    seq_file = tmp_path / "seqs.fasta"
+    seq_file.write_text(">A\nAAAA\n>B\nAAAA\n>C\nTTTT\n>D\nTTTT\n")
+
+    # Alt beats ref by only +0.5 logL (below min_alt_logl_gain=2.0).
+    class _WeakAltRAxML:
+        def get_site_likelihoods_batch(self, trees, _seq, **_kw):
+            scores = []
+            for tr in trees:
+                # Identify whether (A, B) is a clade (ref) or not (alt).
+                is_ref = any(
+                    {lf.taxon.label for lf in nd.leaf_iter()} == {"A", "B"}
+                    for nd in tr.internal_nodes()
+                )
+                val = -10.0 if is_ref else -9.5
+                scores.append(np.array([val, 0.0, 0.0, 0.0]))
+            return scores
+
+    maf = MAF.get_maf_4cut(ref, alt)
+    rec = Reconciler(
+        _WeakAltRAxML(),
+        lower_bound_ratio=0.1,
+        prior_gamma=0.0,
+        min_alt_logl_gain=2.0,
+        beam_mode="pareto",
+        temp_dir=str(tmp_path),
+    )
+    sampled = rec(ref, alt, maf, str(seq_file))
+    assert len(sampled) == 1
+    assert sampled[0].alt_steps == 0
+    assert MAF.get_spr_dist(ref, sampled[0].tree) == 0

@@ -513,8 +513,13 @@ class ARGBuilder(object):
                     )
 
             if len(sampled_rec_trees) > self.max_sample_size:
-                sampled_rec_trees.sort(key=lambda x: x.like)
-                sampled_rec_trees = sampled_rec_trees[-self.max_sample_size:]
+                if getattr(self.reconciler, "beam_mode", "likelihood") == "pareto":
+                    sampled_rec_trees = Reconciler.select_pareto_beam(
+                        sampled_rec_trees, self.max_sample_size
+                    )
+                else:
+                    sampled_rec_trees.sort(key=lambda x: x.like)
+                    sampled_rec_trees = sampled_rec_trees[-self.max_sample_size:]
             sampled_sources = [s.source for s in sampled_rec_trees]
 
             previous_count = sum(1 for n in sampled_rec_trees if n.index == 'Previous')

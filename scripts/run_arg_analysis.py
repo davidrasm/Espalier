@@ -837,6 +837,10 @@ Examples:
                              'or generations for coalescent-generation trees.')
     parser.add_argument('--beam-width', type=int, default=256,
                         help='Max partially reconciled trees kept per MAF level (default: 256; 0 disables)')
+    parser.add_argument('--beam-mode', choices=['likelihood', 'pareto'], default='likelihood',
+                        help='Beam selection strategy: likelihood (top raw logL) or pareto (upper convex hull over alt_steps vs logL)')
+    parser.add_argument('--min-alt-logl-gain', type=float, default=0.0,
+                        help='Minimum log-likelihood gain (alt - ref) required to retain an alt regraft (default: 0.0; e.g. 2.0 collapses polytomy noise)')
     parser.add_argument('--max-search-nodes', type=int, default=25000,
                         help='Max reconciliation search nodes before greedy completion (default: 25000; 0 disables)')
     parser.add_argument('--lower-bound-ratio', type=float, default=0.1,
@@ -878,6 +882,8 @@ def main():
     RAXML_THREADS = max(1, int(args.raxml_threads))
     ANALYSIS_MODE = args.analysis_mode
     BEAM_WIDTH = None if args.beam_width <= 0 else int(args.beam_width)
+    BEAM_MODE = args.beam_mode
+    MIN_ALT_LOGL_GAIN = max(0.0, float(args.min_alt_logl_gain))
     MAX_SEARCH_NODES = None if args.max_search_nodes <= 0 else int(args.max_search_nodes)
     LOWER_BOUND_RATIO = float(args.lower_bound_ratio)
 
@@ -984,6 +990,8 @@ def main():
         prior_gamma=INITIAL_REC_RATE,
         temp_dir=temp_dir,
         beam_width=BEAM_WIDTH,
+        beam_mode=BEAM_MODE,
+        min_alt_logl_gain=MIN_ALT_LOGL_GAIN,
         max_search_nodes=MAX_SEARCH_NODES,
         tree_units=TREE_TIME_UNIT,
         clock_rate=raxml_clock_rate,

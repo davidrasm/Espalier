@@ -108,6 +108,12 @@ class Reconciler(object):
                 temp_dir (str): directory to store temp output
                 beam_width (int): max partially reconciled trees carried forward per MAF subtree.
                     Set None to disable.
+                beam_mode (str): 'likelihood' (default, top raw logL) or 'pareto' (upper convex
+                    hull / Pareto frontier over (alt_steps, logL) so parsimonious paths are not
+                    evicted by small noisy alt gains).
+                min_alt_logl_gain (float): minimum log-likelihood gain (alt_like - ref_like)
+                    required before retaining an alt regraft (default 0.0; e.g. 2.0 collapses
+                    unsupported polytomy splits matching ~p<0.05 LRT).
                 max_search_nodes (int): hard cap on search nodes evaluated. Set None to disable.
                 canonicalize (bool): canonicalize child ordering on candidate trees (default True)
                 deduplicate (bool): merge identical candidate states within a level (default True)
@@ -122,6 +128,11 @@ class Reconciler(object):
         self.prior_gamma = prior_gamma
         self.temp_dir = kwargs.get('temp_dir', './')
         self.beam_width = kwargs.get('beam_width', 256)
+        beam_mode = str(kwargs.get('beam_mode', 'likelihood')).strip().lower()
+        if beam_mode not in ('likelihood', 'pareto'):
+            raise ValueError(f"Unsupported beam_mode '{beam_mode}'; expected 'likelihood' or 'pareto'")
+        self.beam_mode = beam_mode
+        self.min_alt_logl_gain = max(0.0, float(kwargs.get('min_alt_logl_gain', 0.0)))
         self.max_search_nodes = kwargs.get('max_search_nodes', 25000)
         self.canonicalize = bool(kwargs.get('canonicalize', True))
         self._deduplicate_explicit = 'deduplicate' in kwargs
@@ -168,6 +179,29 @@ class Reconciler(object):
         if site_weights is None:
             return float(np.sum(site_likes))
         return float(np.dot(site_likes, site_weights))
+
+    def _select_pair_branches(
+        self, rec_tree_ref, ref_like, ref_key, rec_tree_alt, alt_like, alt_key
+    ):
+        """Select which of (ref, alt) candidates to retain at a MAF step."""
+        if self.min_alt_logl_gain > 0.0:
+            gain = alt_like - ref_like
+            if gain < self.min_alt_logl_gain:
+                return [(rec_tree_ref, ref_like, ref_key, "ref")]
+            candidates = [(rec_tree_alt, alt_like, alt_key, "alt")]
+            if math.exp(self.min_alt_logl_gain - gain) > self.lower_bound_ratio:
+                candidates.append((rec_tree_ref, ref_like, ref_key, "ref"))
+            return candidates
+
+        if ref_like > alt_like:
+            candidates = [(rec_tree_ref, ref_like, ref_key, "ref")]
+            if math.exp(alt_like - ref_like) > self.lower_bound_ratio:
+                candidates.append((rec_tree_alt, alt_like, alt_key, "alt"))
+            return candidates
+        candidates = [(rec_tree_alt, alt_like, alt_key, "alt")]
+        if math.exp(ref_like - alt_like) > self.lower_bound_ratio:
+            candidates.append((rec_tree_ref, ref_like, ref_key, "ref"))
+        return candidates
 
     def _build_candidate_pair(self, parent, sub_tree, ref, alt):
         rec_tree = parent.tree
@@ -376,30 +410,33 @@ class Reconciler(object):
                         candidates = [(rec_tree_ref, ref_like, ref_key, "ref")]
                     else:
                         alt_like = self._cache_get(alt_key)
-                        if ref_like > alt_like:
-                            candidates = [(rec_tree_ref, ref_like, ref_key, "ref")]
-                            ratio = math.exp(alt_like - ref_like)
-                            if ratio > self.lower_bound_ratio:
-                                candidates.append((rec_tree_alt, alt_like, alt_key, "alt"))
-                        else:
-                            candidates = [(rec_tree_alt, alt_like, alt_key, "alt")]
-                            ratio = math.exp(ref_like - alt_like)
-                            if ratio > self.lower_bound_ratio:
-                                candidates.append((rec_tree_ref, ref_like, ref_key, "ref"))
+                        candidates = self._select_pair_branches(
+                            rec_tree_ref, ref_like, ref_key, rec_tree_alt, alt_like, alt_key
+                        )
 
+                    parent_alt_steps = int(getattr(parent, "alt_steps", 0))
                     for cand_tree, cand_like, cand_key, branch_kind in candidates:
                         if branch_kind == "ref":
                             ref_count += 1
+                            child_alt_steps = parent_alt_steps
                         else:
                             alt_count += 1
+                            child_alt_steps = parent_alt_steps + 1
                         child = ReconciledTree(
-                            parent=None, tree=cand_tree, index=maf_index, like=cand_like
+                            parent=None,
+                            tree=cand_tree,
+                            index=maf_index,
+                            like=cand_like,
+                            alt_steps=child_alt_steps,
                         )
                         if deduplicate_active:
                             existing = seen_states.get(cand_key)
                             if existing is not None:
                                 dedup_merged += 1
-                                if cand_like > existing.like:
+                                if (cand_like, -child_alt_steps) > (
+                                    existing.like,
+                                    -int(getattr(existing, "alt_steps", 0)),
+                                ):
                                     seen_states[cand_key] = child
                             else:
                                 seen_states[cand_key] = child
@@ -444,33 +481,34 @@ class Reconciler(object):
 
                     logging.debug("Updating search tree")
 
-                    if ref_like > alt_like:
-                        chosen = [(rec_tree_ref, ref_like, "ref")]
-                        ratio = math.exp(alt_like - ref_like)
-                        if ratio > self.lower_bound_ratio:
-                            chosen.append((rec_tree_alt, alt_like, "alt"))
-                            logging.debug("Added lower like node to search tree. Like ratio = " + f'{ratio:.2f}')
-                    else:
-                        chosen = [(rec_tree_alt, alt_like, "alt")]
-                        ratio = math.exp(ref_like - alt_like)
-                        if ratio > self.lower_bound_ratio:
-                            chosen.append((rec_tree_ref, ref_like, "ref"))
-                            logging.debug("Added lower like node to search tree. Like ratio = " + f'{ratio:.2f}')
+                    chosen = self._select_pair_branches(
+                        rec_tree_ref, ref_like, None, rec_tree_alt, alt_like, None
+                    )
 
-                    for cand_tree, cand_like, branch_kind in chosen:
+                    parent_alt_steps = int(getattr(parent, "alt_steps", 0))
+                    for cand_tree, cand_like, _cand_key, branch_kind in chosen:
                         if branch_kind == "ref":
                             ref_count += 1
+                            child_alt_steps = parent_alt_steps
                         else:
                             alt_count += 1
+                            child_alt_steps = parent_alt_steps + 1
                         child = ReconciledTree(
-                            parent=None, tree=cand_tree, index=maf_index, like=cand_like
+                            parent=None,
+                            tree=cand_tree,
+                            index=maf_index,
+                            like=cand_like,
+                            alt_steps=child_alt_steps,
                         )
                         if deduplicate_active:
                             cand_key = tree_state_key(cand_tree)
                             existing = seen_states.get(cand_key)
                             if existing is not None:
                                 dedup_merged += 1
-                                if cand_like > existing.like:
+                                if (cand_like, -child_alt_steps) > (
+                                    existing.like,
+                                    -int(getattr(existing, "alt_steps", 0)),
+                                ):
                                     seen_states[cand_key] = child
                             else:
                                 seen_states[cand_key] = child
@@ -487,8 +525,11 @@ class Reconciler(object):
                     break
 
             if self.beam_width and len(next_frontier) > self.beam_width:
-                next_frontier.sort(key=lambda nd: nd.like, reverse=True)
-                next_frontier = next_frontier[:self.beam_width]
+                if self.beam_mode == "pareto":
+                    next_frontier = select_pareto_beam(next_frontier, self.beam_width)
+                else:
+                    next_frontier.sort(key=lambda nd: nd.like, reverse=True)
+                    next_frontier = next_frontier[:self.beam_width]
                 truncated_levels += 1
 
             prev_frontier_len = len(frontier)
@@ -592,11 +633,26 @@ class Reconciler(object):
                 node, maf[maf_index], ref, alt, seq_dict, start_pos, end_pos, left_dists, right_dists
             )
 
-            if ref_like > alt_like:
-                node = ReconciledTree(parent=None, tree=rec_tree_ref, index=maf_index, like=ref_like)
+            parent_alt_steps = int(getattr(node, "alt_steps", 0))
+            if (alt_like - ref_like) < self.min_alt_logl_gain or (
+                self.min_alt_logl_gain == 0.0 and ref_like > alt_like
+            ):
+                node = ReconciledTree(
+                    parent=None,
+                    tree=rec_tree_ref,
+                    index=maf_index,
+                    like=ref_like,
+                    alt_steps=parent_alt_steps,
+                )
                 ref_count += 1
             else:
-                node = ReconciledTree(parent=None, tree=rec_tree_alt, index=maf_index, like=alt_like)
+                node = ReconciledTree(
+                    parent=None,
+                    tree=rec_tree_alt,
+                    index=maf_index,
+                    like=alt_like,
+                    alt_steps=parent_alt_steps + 1,
+                )
                 alt_count += 1
 
         node.source = 'Reconciled'
@@ -607,16 +663,97 @@ class Reconciler(object):
 _ORIG_SCORE_CANDIDATES = Reconciler._score_candidates
 
 
+def select_pareto_beam(candidates, beam_width):
+    """Select up to beam_width candidates spanning the (alt_steps, like) Pareto frontier.
+
+    Any candidate with more alt_steps and <= likelihood than another candidate is
+    strictly dominated under every positive Viterbi SPR transition penalty. We
+    prioritize the upper convex hull of (alt_steps, like) — the exact set of
+    states that can win Viterbi for some recombination rate > 0 — then fill
+    remaining slots across undominated Pareto points and top raw likelihoods.
+    """
+    if len(candidates) <= beam_width:
+        return list(candidates)
+
+    by_k = {}
+    for nd in candidates:
+        k = int(getattr(nd, "alt_steps", 0))
+        prev = by_k.get(k)
+        if prev is None or nd.like > prev.like:
+            by_k[k] = nd
+
+    pareto = []
+    best_like = -math.inf
+    for k in sorted(by_k):
+        nd = by_k[k]
+        if nd.like > best_like:
+            pareto.append(nd)
+            best_like = nd.like
+
+    hull = []
+    for nd in pareto:
+        k_new = int(getattr(nd, "alt_steps", 0))
+        while len(hull) >= 2:
+            a, b = hull[-2], hull[-1]
+            ka, kb = int(getattr(a, "alt_steps", 0)), int(getattr(b, "alt_steps", 0))
+            if (b.like - a.like) * (k_new - kb) <= (nd.like - b.like) * (kb - ka):
+                hull.pop()
+            else:
+                break
+        hull.append(nd)
+
+    selected = []
+    selected_ids = set()
+
+    def _add(nd):
+        oid = id(nd)
+        if oid not in selected_ids:
+            selected_ids.add(oid)
+            selected.append(nd)
+
+    if len(hull) <= beam_width:
+        for nd in hull:
+            _add(nd)
+    else:
+        _add(hull[0])
+        _add(hull[-1])
+        slots = beam_width - len(selected)
+        if slots > 0:
+            inner = hull[1:-1]
+            for idx in np.linspace(0, len(inner) - 1, slots, dtype=int):
+                _add(inner[int(idx)])
+
+    if len(selected) < beam_width:
+        rem_pareto = [nd for nd in pareto if id(nd) not in selected_ids]
+        slots = beam_width - len(selected)
+        if len(rem_pareto) <= slots:
+            for nd in rem_pareto:
+                _add(nd)
+        elif slots > 0:
+            for idx in np.linspace(0, len(rem_pareto) - 1, slots, dtype=int):
+                _add(rem_pareto[int(idx)])
+
+    if len(selected) < beam_width:
+        rest = [nd for nd in candidates if id(nd) not in selected_ids]
+        rest.sort(key=lambda nd: (nd.like, -int(getattr(nd, "alt_steps", 0))), reverse=True)
+        for nd in rest[: beam_width - len(selected)]:
+            _add(nd)
+
+    selected.sort(key=lambda nd: (nd.like, -int(getattr(nd, "alt_steps", 0))), reverse=True)
+    return selected[:beam_width]
+
+
 class ReconciledTree:
     """
         Simple class for storing reconciled trees along with their metadata used for post-processing
     """
-    def __init__(self, parent=None, tree=None, index=-1, like=0.0, source=None):
+    def __init__(self, parent=None, tree=None, index=-1, like=0.0, source=None, alt_steps=0):
         self.parent = parent
         self.tree = tree
         self.index = index
         self.like = like
         self.source = source
+        self.alt_steps = int(alt_steps)
 
 
 def _postorder_leaf_sets(tree):
