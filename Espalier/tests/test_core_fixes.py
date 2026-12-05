@@ -359,3 +359,90 @@ def test_spr_tester_lrt_runs_cleanly_on_discordant_pair(tmp_path):
     assert len(df) == len(maf) - 1
     assert np.isfinite(df["lambda"].to_numpy()).all()
     assert (df["p_value"].to_numpy() < 0.05).all()
+
+
+def test_attach_subtree_preserves_exact_non_ultrametric_substitution_branches():
+    """Regrafting a deeper heterochronous clade onto a shallower sister must not zero branches."""
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D"])
+    # Guide tree is strongly non-ultrametric: C has a long tip branch (0.08) while A,B are short (0.005).
+    guide = _tree("(((A:0.005,B:0.005):0.003,C:0.080):0.010,D:0.004);", ns)
+    # Remove C from guide (suppressing its parent merges 0.003 + 0.010 = 0.013 onto (A,B)).
+    rec = _tree("((A:0.005,B:0.005):0.013,D:0.004);", ns)
+    sub = _tree("C:0.080;", ns)
+
+    edge = find_attachment_edge(rec, guide, sub)
+    rebuilt = attach_subtree(rec, sub, guide, edge, tree_units="substitutions")
+
+    def clade_lengths(tree):
+        out = {}
+        for nd in tree.postorder_node_iter():
+            if nd.is_leaf():
+                cl = frozenset([nd.taxon.label])
+            else:
+                cl = frozenset().union(*(out[ch][0] for ch in nd.child_node_iter()))
+            out[nd] = (cl, nd.edge_length)
+        return {cl: el for cl, el in out.values() if el is not None}
+
+    expected = clade_lengths(guide)
+    actual = clade_lengths(rebuilt)
+    assert set(actual) == set(expected)
+    for clade, exp_len in expected.items():
+        assert actual[clade] == pytest.approx(exp_len, abs=1e-12)
+
+
+def test_maf_4cut_components_strictly_agree_and_are_invariant_to_sibling_order():
+    ns = dendropy.TaxonNamespace(list("abcdefgh"))
+    t1 = _tree("(b,((c,((d,(e,f)),(g,a))),h));", ns)
+    t2 = _tree("((h,(f,b)),((c,(e,(a,d))),g));", ns)
+    forest = MAF.get_maf_4cut(t1, t2)
+
+    # Every returned component must strictly agree in rooted topology between t1 and t2.
+    for comp in forest:
+        taxa = [lf.taxon.label for lf in comp.leaf_node_iter()]
+        if len(taxa) <= 2:
+            continue
+        sub1 = t1.extract_tree_with_taxa_labels(taxa)
+        sub2 = t2.extract_tree_with_taxa_labels(taxa)
+        sub1.encode_bipartitions()
+        sub2.encode_bipartitions()
+        assert set(sub1.split_bitmask_edge_map) == set(sub2.split_bitmask_edge_map)
+
+    # Reversing every internal node's child list must not change the MAF distance.
+    t1_rev = t1.clone(depth=2)
+    t2_rev = t2.clone(depth=2)
+    for tr in (t1_rev, t2_rev):
+        for nd in tr.preorder_node_iter():
+            nd.set_child_nodes(list(reversed(nd.child_nodes())))
+    assert MAF.get_spr_dist(t1, t2) == MAF.get_spr_dist(t1_rev, t2_rev)
+
+
+def test_rspr_array_deduplicates_identical_topologies():
+    from Espalier.ARGBuilder import _get_rSPR_array
+
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D"])
+    t1a = _tree("((A:0.1,B:0.1):0.2,(C:0.1,D:0.1):0.2);", ns)
+    t1b = _tree("((D:0.3,C:0.3):0.4,(B:0.2,A:0.2):0.4);", ns)  # identical topology, swapped order & lengths
+    t2 = _tree("(((A:0.1,C:0.1):0.1,B:0.2):0.1,D:0.3);", ns)
+
+    arr = _get_rSPR_array([[t1a, t1b], [t1b, t2]])
+    assert arr[1][0, 0] == 0.0
+    assert arr[1][1, 0] == 0.0
+    assert arr[1][0, 1] == arr[1][1, 1] == MAF.get_spr_dist(t1a, t2)
+
+
+def test_reconciler_does_not_retain_parent_chain_references(tmp_path):
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D"])
+    ref = _tree("((A:0.1,B:0.1):0.2,(C:0.1,D:0.1):0.2);", ns)
+    alt = _tree("((A:0.1,C:0.1):0.2,(B:0.1,D:0.1):0.2);", ns)
+    seq_file = tmp_path / "seqs.fasta"
+    seq_file.write_text(">A\nAAAA\n>B\nAAAA\n>C\nTTTT\n>D\nTTTT\n")
+
+    class _ConstRAxML:
+        def get_site_likelihoods_batch(self, trees, _seq, **_kw):
+            return [np.zeros(4) for _ in trees]
+
+    reconciler = Reconciler(_ConstRAxML(), lower_bound_ratio=0.1, prior_gamma=0.0, temp_dir=str(tmp_path))
+    maf = MAF.get_maf_4cut(ref, alt)
+    sampled = reconciler(ref, alt, maf, str(seq_file))
+    assert sampled
+    assert all(node.parent is None for node in sampled)

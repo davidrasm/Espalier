@@ -11,6 +11,7 @@
 ##########################
 
 from collections import OrderedDict
+import gc
 import logging
 import math
 import os
@@ -63,13 +64,16 @@ def _length_key(value):
 
 
 def canonicalize_tree(tree):
-    """Reorder child nodes in place by sorted descendant taxon labels."""
+    """Reorder child nodes in place by ascending clade size then sorted descendant labels."""
     labels = {}
     for node in tree.postorder_node_iter():
         if node.is_leaf():
             labels[node] = (str(node.taxon.label),)
         else:
-            children = sorted(node.child_nodes(), key=lambda ch: labels[ch])
+            children = sorted(
+                node.child_nodes(),
+                key=lambda ch: (len(labels[ch]), labels[ch]),
+            )
             node.set_child_nodes(children)
             labels[node] = tuple(sorted(lbl for ch in children for lbl in labels[ch]))
     return tree
@@ -389,7 +393,7 @@ class Reconciler(object):
                         else:
                             alt_count += 1
                         child = ReconciledTree(
-                            parent=parent, tree=cand_tree, index=maf_index, like=cand_like
+                            parent=None, tree=cand_tree, index=maf_index, like=cand_like
                         )
                         if deduplicate_active:
                             existing = seen_states.get(cand_key)
@@ -459,7 +463,7 @@ class Reconciler(object):
                         else:
                             alt_count += 1
                         child = ReconciledTree(
-                            parent=parent, tree=cand_tree, index=maf_index, like=cand_like
+                            parent=None, tree=cand_tree, index=maf_index, like=cand_like
                         )
                         if deduplicate_active:
                             cand_key = tree_state_key(cand_tree)
@@ -487,7 +491,10 @@ class Reconciler(object):
                 next_frontier = next_frontier[:self.beam_width]
                 truncated_levels += 1
 
+            prev_frontier_len = len(frontier)
             frontier = next_frontier
+            if prev_frontier_len >= 16:
+                gc.collect()
 
         if budget_exhausted:
             max_index = max(nd.index for nd in frontier)
@@ -586,10 +593,10 @@ class Reconciler(object):
             )
 
             if ref_like > alt_like:
-                node = ReconciledTree(parent=node, tree=rec_tree_ref, index=maf_index, like=ref_like)
+                node = ReconciledTree(parent=None, tree=rec_tree_ref, index=maf_index, like=ref_like)
                 ref_count += 1
             else:
-                node = ReconciledTree(parent=node, tree=rec_tree_alt, index=maf_index, like=alt_like)
+                node = ReconciledTree(parent=None, tree=rec_tree_alt, index=maf_index, like=alt_like)
                 alt_count += 1
 
         node.source = 'Reconciled'
@@ -671,6 +678,20 @@ def find_attachment_edge(rec_tree, guide_tree, subtree):
     return attachment_edge
 
 
+def _path_length_between(ancestor, descendant):
+    """Sum branch lengths along the path from descendant up to ancestor, or None if unreachable."""
+    if ancestor is None or descendant is None:
+        return None
+    total = 0.0
+    curr = descendant
+    while curr is not None and curr is not ancestor:
+        total += float(curr.edge_length or 0.0)
+        curr = curr.parent_node
+    if curr is not ancestor:
+        return None
+    return total
+
+
 def attach_subtree(
     rec_tree,
     sub_tree,
@@ -681,21 +702,20 @@ def attach_subtree(
 ):
     """
         Attach sub_tree to rec_tree along attachment_edge by regrafting.
-        Attachment tree (guide tree) is used to determine the graft node height.
+        Attachment tree (guide tree) is used to determine the graft node height
+        (dated trees) or evolutionary path branch lengths (substitution trees).
     """
 
     min_edge_length = 0.0
-
-    # Precompute consistent subtree height before optional deep rooting so
-    # add_deep_root chooses a stem taller than both rec_tree and sub_tree.
-    calc_consistent_node_ages(sub_tree, tree_units=tree_units)
-    subtree_height = float(sub_tree.seed_node.age)
+    normalized_units = normalize_tree_units(tree_units)
 
     attachment_parent_node = attachment_edge.tail_node
     attachment_sister_node = attachment_edge.head_node
     deep_rooted = False
     if not attachment_parent_node:
         logging.debug("Deep rooting tree")
+        calc_consistent_node_ages(sub_tree, tree_units=tree_units)
+        subtree_height = float(sub_tree.seed_node.age)
         rec_tree = TreeOps.add_deep_root(
             rec_tree, min_root_height=subtree_height, tree_units=tree_units
         )
@@ -703,19 +723,23 @@ def attach_subtree(
         attachment_parent_node = attachment_edge.tail_node
         attachment_sister_node = attachment_edge.head_node
 
-    # Get chronologically consistent temporal constraints on graft node height
-    calc_consistent_node_ages(rec_tree, tree_units=tree_units)
-    attachment_parent_height = float(attachment_parent_node.age)
-    max_height = attachment_parent_height
-    sister_subtree_height = float(attachment_sister_node.age)
-    min_height = max(sister_subtree_height, subtree_height)
-
-    if attachment_parent_height < sister_subtree_height:
-        logging.warning("Parent height is below sister subtree height")
-    if attachment_parent_height < subtree_height:
-        logging.debug("Parent height is below subtree height (different segment clock scale)")
-
     attachment_edge_length = attachment_sister_node.edge_length or 0.0
+
+    if not midpoint and normalized_units == TREE_UNITS_DATED:
+        calc_consistent_node_ages(sub_tree, tree_units=tree_units)
+        subtree_height = float(sub_tree.seed_node.age)
+        # Get chronologically consistent temporal constraints on graft node height
+        calc_consistent_node_ages(rec_tree, tree_units=tree_units)
+        attachment_parent_height = float(attachment_parent_node.age)
+        max_height = attachment_parent_height
+        sister_subtree_height = float(attachment_sister_node.age)
+        min_height = max(sister_subtree_height, subtree_height)
+
+        if attachment_parent_height < sister_subtree_height:
+            logging.warning("Parent height is below sister subtree height")
+        if attachment_parent_height < subtree_height:
+            logging.debug("Parent height is below subtree height (different segment clock scale)")
+
     graft_node = attachment_parent_node.new_child()
 
     sister_subtree = TreeOps.extract_subtree(rec_tree, attachment_sister_node)
@@ -724,7 +748,7 @@ def attach_subtree(
     )
 
     # Preserve dated tip ages across extracted sister subtree if present.
-    if normalize_tree_units(tree_units) == "dated":
+    if normalized_units == TREE_UNITS_DATED:
         tip_age_map = {
             lf.taxon.label: float(getattr(lf, "_tip_age", lf.age))
             for lf in rec_tree.leaf_node_iter()
@@ -736,6 +760,93 @@ def attach_subtree(
 
     if midpoint:
         graft_node.edge.length = attachment_edge_length / 2.0
+        sister_subtree_root = sister_subtree.seed_node
+        sister_subtree_root.edge.length = attachment_edge_length / 2.0
+        graft_node.add_child(sister_subtree_root)
+        subtree_root = sub_tree.seed_node
+        subtree_root.edge.length = attachment_edge_length / 2.0
+        graft_node.add_child(subtree_root)
+    elif normalized_units == TREE_UNITS_SUBSTITUTIONS:
+        # On substitution-unit (often non-ultrametric) trees, derive regraft branch
+        # lengths directly from evolutionary path lengths along the guide tree so
+        # non-ultrametric clade depth differences do not collapse real branches to 0.
+        sub_taxa = sorted(
+            lf.taxon.label for lf in sub_tree.leaf_node_iter() if lf.taxon is not None
+        )
+        sis_taxa = sorted(
+            lf.taxon.label for lf in sister_subtree.leaf_node_iter() if lf.taxon is not None
+        )
+        mrca_taxa = sorted(set(sub_taxa) | set(sis_taxa))
+        mrca = attachment_tree.mrca(taxon_labels=mrca_taxa) if mrca_taxa else None
+        sub_mrca = attachment_tree.mrca(taxon_labels=sub_taxa) if sub_taxa else None
+        sis_mrca = attachment_tree.mrca(taxon_labels=sis_taxa) if sis_taxa else None
+
+        d_sub = (
+            _path_length_between(mrca, sub_mrca)
+            if (mrca is not None and sub_mrca is not None and mrca is not sub_mrca)
+            else None
+        )
+        d_sis = (
+            _path_length_between(mrca, sis_mrca)
+            if (mrca is not None and sis_mrca is not None and mrca is not sis_mrca)
+            else None
+        )
+
+        if d_sub is None:
+            existing_sub_len = sub_tree.seed_node.edge.length
+            d_sub = (
+                float(existing_sub_len)
+                if existing_sub_len is not None and float(existing_sub_len) > 0.0
+                else attachment_edge_length / 2.0
+            )
+
+        if deep_rooted:
+            upper_len = min_edge_length
+            if d_sis is not None:
+                lower_len = max(d_sis, min_edge_length)
+            else:
+                existing_sis_len = sister_subtree.seed_node.edge.length
+                lower_len = (
+                    float(existing_sis_len)
+                    if existing_sis_len is not None and float(existing_sis_len) > 0.0
+                    else attachment_edge_length / 2.0
+                )
+        else:
+            if d_sis is not None and 0.0 <= d_sis <= attachment_edge_length:
+                lower_len = d_sis
+                upper_len = attachment_edge_length - d_sis
+            elif d_sis is not None and attachment_edge_length > 0.0:
+                other_taxa = [
+                    lf.taxon.label
+                    for lf in attachment_parent_node.leaf_iter()
+                    if lf.taxon is not None and lf.taxon.label != "dummy"
+                ]
+                parent_taxa = sorted(set(mrca_taxa) | set(other_taxa))
+                parent_mrca = (
+                    attachment_tree.mrca(taxon_labels=parent_taxa) if parent_taxa else None
+                )
+                d_up = (
+                    _path_length_between(parent_mrca, mrca)
+                    if (parent_mrca is not None and mrca is not None and parent_mrca is not mrca)
+                    else None
+                )
+                if d_up is not None and (d_up + d_sis) > 0.0:
+                    lower_len = attachment_edge_length * (d_sis / (d_up + d_sis))
+                    upper_len = attachment_edge_length - lower_len
+                else:
+                    lower_len = attachment_edge_length / 2.0
+                    upper_len = attachment_edge_length / 2.0
+            else:
+                lower_len = attachment_edge_length / 2.0
+                upper_len = attachment_edge_length / 2.0
+
+        graft_node.edge.length = max(upper_len, min_edge_length)
+        sister_subtree_root = sister_subtree.seed_node
+        sister_subtree_root.edge.length = max(lower_len, min_edge_length)
+        graft_node.add_child(sister_subtree_root)
+        subtree_root = sub_tree.seed_node
+        subtree_root.edge.length = max(d_sub, min_edge_length)
+        graft_node.add_child(subtree_root)
     else:
         # Use deterministic full-clade MRCA rather than leaf_nodes()[0], which
         # previously made graft heights sensitive to sibling child order.
@@ -754,11 +865,6 @@ def attach_subtree(
             graft_node_age = min_height + (max_height - min_height) / 2.0
         graft_node.edge.length = max(attachment_parent_height - graft_node_age, min_edge_length)
 
-    if midpoint:
-        sister_subtree_root = sister_subtree.seed_node
-        sister_subtree_root.edge.length = attachment_edge_length / 2.0
-        graft_node.add_child(sister_subtree_root)
-    else:
         TreeOps.regraft_subtree(
             sister_subtree,
             graft_node,
@@ -766,12 +872,6 @@ def attach_subtree(
             min_edge_length=min_edge_length,
             tree_units=tree_units,
         )
-
-    if midpoint:
-        subtree_root = sub_tree.seed_node
-        subtree_root.edge.length = attachment_edge_length / 2.0
-        graft_node.add_child(subtree_root)
-    else:
         TreeOps.regraft_subtree(
             sub_tree,
             graft_node,

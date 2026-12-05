@@ -653,20 +653,55 @@ _ORIG_GET_LIKE_ARRAY = ARGBuilder._get_like_array
 _ORIG_GET_RECOMB_TRANS_PROBS = ARGBuilder._get_recomb_trans_probs
 
 
+_ORIG_GET_SPR_DIST = MAF.get_spr_dist
+
+
+def _rooted_topology_key(tree):
+    """Canonical rooted topology key invariant to branch lengths and sibling order."""
+    keys = {}
+    for node in tree.postorder_node_iter():
+        if node.is_leaf():
+            keys[node] = str(node.taxon.label) if node.taxon is not None else ""
+        else:
+            child_keys = sorted(keys[ch] for ch in node.child_node_iter())
+            keys[node] = "(" + ",".join(child_keys) + ")"
+    return keys.get(tree.seed_node, "")
+
+
 def _get_rSPR_array(tree_trellis):
     """
-        Compute rooted subtree-prune-regraft distance between all pairs of adjacent local trees in tree_trellis
+        Compute rooted subtree-prune-regraft distance between all pairs of adjacent local trees in tree_trellis.
+        Deduplicates identical rooted topology pairs when using the default MAF.get_spr_dist.
     """
 
     rSPR_array = [None]
     segments = len(tree_trellis)
+    use_cache = MAF.get_spr_dist is _ORIG_GET_SPR_DIST
+    topo_cache = {}
     for loc in range(1, segments):
         trees = tree_trellis[loc]
         prev_trees = tree_trellis[loc - 1]
         rSPRs = np.zeros((len(prev_trees), len(trees)))
-        for i, tree_i in enumerate(prev_trees):
-            for j, tree_j in enumerate(trees):
-                rSPRs[i][j] = MAF.get_spr_dist(tree_i, tree_j)
+        if use_cache:
+            prev_keys = [_rooted_topology_key(tr) for tr in prev_trees]
+            curr_keys = [_rooted_topology_key(tr) for tr in trees]
+            for i, tree_i in enumerate(prev_trees):
+                ki = prev_keys[i]
+                for j, tree_j in enumerate(trees):
+                    kj = curr_keys[j]
+                    if ki == kj:
+                        rSPRs[i][j] = 0.0
+                        continue
+                    pair_key = (ki, kj)
+                    cached = topo_cache.get(pair_key)
+                    if cached is None:
+                        cached = float(MAF.get_spr_dist(tree_i, tree_j))
+                        topo_cache[pair_key] = cached
+                    rSPRs[i][j] = cached
+        else:
+            for i, tree_i in enumerate(prev_trees):
+                for j, tree_j in enumerate(trees):
+                    rSPRs[i][j] = MAF.get_spr_dist(tree_i, tree_j)
         rSPR_array.append(rSPRs)
 
     return rSPR_array

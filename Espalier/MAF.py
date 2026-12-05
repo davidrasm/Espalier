@@ -13,6 +13,36 @@
 from Espalier import TreeOps
 import dendropy
 
+def _is_subtree_concordant(edge):
+    """Return True iff edge and every descendant edge under edge.head_node are concordant."""
+    if edge is None or not getattr(edge, "concordant", False):
+        return False
+    for nd in edge.head_node.preorder_iter():
+        if nd.edge is not None and not getattr(nd.edge, "concordant", False):
+            return False
+    return True
+
+
+def _canonicalize_for_maf(tree):
+    """Reorder children by ascending clade size then sorted descendant labels.
+
+    Ensures postorder traversal and 4-cut tie-breaking are invariant to sibling
+    display order while keeping smaller clades first (ascending ladderization).
+    """
+    labels = {}
+    for node in tree.postorder_node_iter():
+        if node.is_leaf():
+            labels[node] = (str(node.taxon.label),)
+        else:
+            children = sorted(
+                node.child_nodes(),
+                key=lambda ch: (len(labels[ch]), labels[ch]),
+            )
+            node.set_child_nodes(children)
+            labels[node] = tuple(sorted(lbl for ch in children for lbl in labels[ch]))
+    return tree
+
+
 def get_maf_4cut(ref_in,alt_in,plot=False):
 
     """
@@ -38,9 +68,10 @@ def get_maf_4cut(ref_in,alt_in,plot=False):
            forest (dendropy.TreeList): the MAF as a list of trees
     """
     
-    #Deep copy original input trees so they are not modified
-    ref = ref_in.clone(depth=2)
-    alt = alt_in.clone(depth=2)
+    # Deep copy and canonicalize working trees so MAF is invariant to sibling order
+    # and never mutates caller-owned inputs.
+    ref = _canonicalize_for_maf(ref_in.clone(depth=2))
+    alt = _canonicalize_for_maf(alt_in.clone(depth=2))
     
     # Deep root trees by adding dummy node as outgroup
     #if deep_root:
@@ -149,7 +180,7 @@ def get_maf_4cut(ref_in,alt_in,plot=False):
         else:
             sibling_edge = child_edges[0]
         alt_edge_B = alt_bipartition_dict.get(sibling_edge.leafset_bitmask,None)
-        if alt_edge_B:
+        if _is_subtree_concordant(alt_edge_B):
             edge_cut_list.append(alt_edge_B)
 
         # Get sibling edge D
@@ -163,36 +194,42 @@ def get_maf_4cut(ref_in,alt_in,plot=False):
                 else:
                     sibling_edge = child_edges[0]
                 alt_edge_D = alt_bipartition_dict.get(sibling_edge.leafset_bitmask,None)
-                if alt_edge_D:
+                if _is_subtree_concordant(alt_edge_D):
                     edge_cut_list.append(alt_edge_D)
         
-        # Cut each edge in edge_cut_list and determine which minimizes discordance"
-        D = [] # array to hold discordance metric
+        # Cut each unique edge in edge_cut_list and determine which minimizes discordance,
+        # breaking ties in favor of the smaller cut clade (then lexicographically) so
+        # large backbone clades are not shattered on tied 4-cut choices.
+        cut_scores = []  # (discordant_edge_count, cut_leaf_count, sorted_leaf_labels)
         alt_cut_trees = []
         ref_cut_trees = []
         components = [] # list to hold cut subtrees
+        seen_bitmasks = set()
         for edge in edge_cut_list:
-            
+            bitmask = edge.leafset_bitmask
+            if bitmask in seen_bitmasks:
+                continue
+            seen_bitmasks.add(bitmask)
+
             alt_cut = alt.clone(depth=2) #Deep copy tree
             ref_cut = ref.clone(depth=2) #Deep copy tree
             
             alt_cut_bipartition_dict = alt_cut.split_bitmask_edge_map
             ref_cut_bipartition_dict = ref_cut.split_bitmask_edge_map
-            bitmask = edge.leafset_bitmask
             alt_cut_edge = alt_cut_bipartition_dict.get(bitmask,None)
             ref_cut_edge = ref_cut_bipartition_dict.get(bitmask,None)
-            
-            # Make sure we're getting the correct edges
-            #edge_taxa = set([lf.taxon.label for lf in edge.head_node.leaf_iter()])
-            #alt_cut_edge_taxa = set([lf.taxon.label for lf in alt_cut_edge.head_node.leaf_iter()])
-            #ref_cut_edge_taxa = set([lf.taxon.label for lf in ref_cut_edge.head_node.leaf_iter()])
+            if alt_cut_edge is None or ref_cut_edge is None:
+                continue
 
-            # Extract subtree from alt and place in subtree components"
+            # Extract subtree from alt and place in subtree components
             child_nd = alt_cut_edge.head_node
             component = TreeOps.extract_subtree(alt_cut,child_nd)
+            comp_labels = tuple(
+                sorted(str(lf.taxon.label) for lf in component.leaf_node_iter() if lf.taxon is not None)
+            )
             components.append(component)
         
-            # Prune subtree from alt_cut"
+            # Prune subtree from alt_cut
             alt_cut.prune_subtree(child_nd, update_bipartitions=True, suppress_unifurcations=True)
         
             # Find and prune corresponding edge in ref_cut tree
@@ -202,12 +239,20 @@ def get_maf_4cut(ref_in,alt_in,plot=False):
             # Update concordance
             ref_cut_bipartition_dict = ref_cut.split_bitmask_edge_map
             discordant = _update_concordance(alt_cut,ref_cut_bipartition_dict)
-            D.append(_count_discordant_edges(alt_cut,ref_cut_bipartition_dict))
+            d_val = _count_discordant_edges(alt_cut,ref_cut_bipartition_dict)
+            cut_scores.append((d_val, len(comp_labels), comp_labels))
             alt_cut_trees.append(alt_cut)
             ref_cut_trees.append(ref_cut)
-            
-        # Decide which cut minimizes D and add cut subtree to forest
-        cut = D.index(min(D))
+
+        if not cut_scores:
+            discordant_edge.concordant = True
+            ref_bipartition_dict = ref.split_bitmask_edge_map
+            discordant = _update_concordance(alt, ref_bipartition_dict)
+            counter += 1
+            continue
+
+        # Decide which cut minimizes (D, cut_clade_size, labels) and add cut subtree to forest
+        cut = min(range(len(cut_scores)), key=lambda idx: cut_scores[idx])
         alt = alt_cut_trees[cut] # Set alt for next iter
         ref = ref_cut_trees[cut] # Set ref for next iter
         cut_tree = components[cut]
