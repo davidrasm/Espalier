@@ -41,6 +41,7 @@ from Espalier.Viterbi import viterbi
 
 
 _ORIG_RECONCILE_LINKED_HEIGHTS = Reconciler.reconcile_linked_heights
+_ORIG_VITERBI = viterbi
 
 
 class ARGBuilder(object):
@@ -108,7 +109,7 @@ class ARGBuilder(object):
         for trees in tree_trellis:
             tl = dendropy.TreeList(taxon_namespace=getattr(trees, 'taxon_namespace', None))
             for tr in trees:
-                tl.append(tr.clone(depth=2))
+                tl.append(TreeOps.clone_tree(tr))
             cloned_trellis.append(tl)
         cloned_sources = [list(src) for src in sources_array]
         return cloned_trellis, cloned_sources
@@ -141,7 +142,7 @@ class ARGBuilder(object):
 
         tree_trellis, sources_array = self._build_trellis(local_tree_files, seq_files, ref)
         for loc in range(n_segments):
-            tree_trellis[loc].append(ref.clone(depth=2))
+            tree_trellis[loc].append(TreeOps.clone_tree(ref))
             sources_array[loc].append('Consensus')
 
         like_array = self._get_like_array(seq_files, tree_trellis)
@@ -189,19 +190,33 @@ class ARGBuilder(object):
         n_segments = len(self.segments)
 
         # Get recombination transition probs between trees based on SPR distances
-        if type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS:
+        use_log_trans = (
+            type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS
+            and viterbi is _ORIG_VITERBI
+        )
+        if use_log_trans:
+            trans_probs = self._get_recomb_trans_probs(
+                tree_trellis,
+                rec_rate,
+                rSPR_array=rSPR_array,
+                boundary_mode=boundary_mode,
+                return_log=True,
+            )
+            tree_path, opt = viterbi(tree_trellis, trans_probs, like_array, log_trans=True)
+        elif type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS:
             trans_probs = self._get_recomb_trans_probs(
                 tree_trellis,
                 rec_rate,
                 rSPR_array=rSPR_array,
                 boundary_mode=boundary_mode,
             )
+            tree_path, opt = viterbi(tree_trellis, trans_probs, like_array)
         else:
             trans_probs = self._get_recomb_trans_probs(tree_trellis, rec_rate)
+            tree_path, opt = viterbi(tree_trellis, trans_probs, like_array)
 
-        # Select a path of local trees to form the basis of the ARG (clone to keep trellis pristine)
-        tree_path, opt = viterbi(tree_trellis, trans_probs, like_array)
-        tree_path = [tr.clone(depth=2) for tr in tree_path]
+        # Clone selected path to keep trellis pristine
+        tree_path = [TreeOps.clone_tree(tr) for tr in tree_path]
 
         # Get source of trees in tree_path
         self.tree_source_path = [sources_array[loc][opt[loc]] for loc in range(n_segments)]
@@ -278,21 +293,37 @@ class ARGBuilder(object):
 
                 try:
                     logging.info("Expectation step: Sampling new tree path")
-                    if type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS:
+                    use_log_trans = (
+                        type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS
+                        and viterbi is _ORIG_VITERBI
+                    )
+                    if use_log_trans:
+                        trans_probs = self._get_recomb_trans_probs(
+                            tree_trellis,
+                            trans_rate,
+                            rSPR_array=rSPR_array,
+                            boundary_mode=boundary_mode,
+                            return_log=True,
+                        )
+                        selected_path, opt = viterbi(
+                            tree_trellis, trans_probs, like_array, log_trans=True
+                        )
+                    elif type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS:
                         trans_probs = self._get_recomb_trans_probs(
                             tree_trellis,
                             trans_rate,
                             rSPR_array=rSPR_array,
                             boundary_mode=boundary_mode,
                         )
+                        selected_path, opt = viterbi(tree_trellis, trans_probs, like_array)
                     else:
                         trans_probs = self._get_recomb_trans_probs(
                             tree_trellis, trans_rate, rSPR_array=rSPR_array
                         )
-                    selected_path, opt = viterbi(tree_trellis, trans_probs, like_array)
+                        selected_path, opt = viterbi(tree_trellis, trans_probs, like_array)
 
                     # Always clone selected trees so EM mutations never corrupt tree_trellis.
-                    tree_path = [tr.clone(depth=2) for tr in selected_path]
+                    tree_path = [TreeOps.clone_tree(tr) for tr in selected_path]
 
                     tree_source_path = [sources_array[loc][opt[loc]] for loc in range(n_segments)]
                     logging.info("Tree source path: " + ' '.join(tree_source_path))
@@ -313,7 +344,7 @@ class ARGBuilder(object):
                     else:
                         tree_path = _jitter_coal_times(tree_path, displace_dt=0.0001)
 
-                    self.last_clean_tree_path = [t.clone(depth=2) for t in tree_path]
+                    self.last_clean_tree_path = [TreeOps.clone_tree(t) for t in tree_path]
 
                     logging.info("Adding recombination events to trees in path")
                     if add_path_rec_nodes is _ORIG_ADD_PATH_REC_NODES:
@@ -323,7 +354,7 @@ class ARGBuilder(object):
                     else:
                         tree_path, total_recs_added = add_path_rec_nodes(tree_path, rng=self.rng)
 
-                    last_tree_path = [t.clone(depth=2) for t in tree_path]
+                    last_tree_path = [TreeOps.clone_tree(t) for t in tree_path]
 
                     # Convert tree path with recombination nodes to tskit TreeSequence
                     if _default_modern or ts_converter is Dendro2TSConverter.convert:
@@ -470,7 +501,12 @@ class ARGBuilder(object):
                 ml_alt_steps = max(0, len(maf) - 1)
                 sampled_rec_trees = list(
                     self.reconciler(
-                        ref, local_tree, maf.clone(), temp_concat_file, seg.start, seg.end
+                        ref,
+                        local_tree,
+                        TreeOps.clone_tree_list(maf),
+                        temp_concat_file,
+                        seg.start,
+                        seg.end,
                     )
                 )
 
@@ -555,7 +591,7 @@ class ARGBuilder(object):
                 sampled_trees.taxon_namespace = ref.taxon_namespace
                 next_previous_alt_steps = []
                 for nd in sampled_rec_trees:
-                    sampled_trees.append(nd.tree.clone(depth=2))
+                    sampled_trees.append(TreeOps.clone_tree(nd.tree))
                     next_previous_alt_steps.append(int(getattr(nd, "alt_steps", 0)))
 
                 sampled_trees.append(local_tree)
@@ -589,6 +625,21 @@ class ARGBuilder(object):
             seg_lengths.append(seg_length)
             self.segments.append(Segment(start=seg_start, end=seg_end, length=seg_length))
 
+    @staticmethod
+    def _scale_tree_for_scoring(tree, target_length):
+        """Return a scoring clone scaled to target_length when both totals > 0, never mutating tree."""
+        if target_length is None or target_length <= 0.0:
+            return tree
+        tr_length = float(tree.length())
+        if tr_length <= 0.0 or math.isclose(tr_length, target_length, rel_tol=1e-6, abs_tol=0.0):
+            return tree
+        scale = target_length / tr_length
+        scaled = TreeOps.clone_tree(tree)
+        for edge in scaled.postorder_edge_iter():
+            if edge.length is not None and edge.length > 0.0:
+                edge.length = float(edge.length) * scale
+        return scaled
+
     def _get_like_array(self, seq_files, tree_array):
         """
             Compute likelihood for all trees in tree_array using batched RAxML scoring
@@ -601,6 +652,7 @@ class ARGBuilder(object):
             seq_file = seq_files[loc]
             trees = list(tree_array[loc])
             seg_branch_scale = 1.0
+            scoring_trees = trees
             if self.tree_units == TREE_UNITS_DATED and trees:
                 if self.clock_rate is not None and float(self.clock_rate) > 0.0:
                     seg_branch_scale = float(self.clock_rate)
@@ -608,9 +660,18 @@ class ARGBuilder(object):
                     # Prefer the segment ML tree (penultimate before Consensus) as reference scale.
                     ref_tree = trees[-2] if len(trees) >= 2 else trees[0]
                     seg_branch_scale = estimate_tree_clock_scale(ref_tree, seq_file)
-            if use_batch and trees:
+            elif self.tree_units == TREE_UNITS_SUBSTITUTIONS and len(trees) >= 2:
+                # Match candidate total divergence to the segment ML tree (penultimate before
+                # Consensus) strictly on temporary scoring clones so gene-rate heterogeneity
+                # does not penalize Consensus/Reconciled/Previous topologies under --opt-branches off.
+                target_length = float(trees[-2].length())
+                if target_length > 0.0:
+                    scoring_trees = [
+                        self._scale_tree_for_scoring(tr, target_length) for tr in trees
+                    ]
+            if use_batch and scoring_trees:
                 tree_likes = self.raxml.get_tree_likelihoods_batch(
-                    trees, seq_file, branch_scale=seg_branch_scale
+                    scoring_trees, seq_file, branch_scale=seg_branch_scale
                 )
             else:
                 tree_likes = []
@@ -618,7 +679,7 @@ class ARGBuilder(object):
                 with tempfile.TemporaryDirectory(
                     prefix="espalier_like_", dir=self.temp_dir
                 ) as run_temp_dir:
-                    for idx, tr in enumerate(trees):
+                    for idx, tr in enumerate(scoring_trees):
                         temp_tree_file = os.path.join(
                             run_temp_dir, f"temp_ref_{loc}_{idx}.tre"
                         )
@@ -641,16 +702,19 @@ class ARGBuilder(object):
         poisson_density=False,
         rSPR_array=None,
         boundary_mode=False,
+        return_log=False,
     ):
         """
-            Compute transition probabilities between adjacent local trees in tree_trellis
-            based on minimum rSPR distance.
+            Compute transition probabilities (or log transition probabilities when return_log=True)
+            between adjacent local trees in tree_trellis based on minimum rSPR distance.
 
             Uses segment-length scaling for uniform-site recombination (boundary_mode=False)
             and single-boundary scaling for reassortment (boundary_mode=True). The per-SPR
             transition probability is smoothly bounded strictly below 0.5 so deep trees or
             high rates never reward spurious extra SPR moves, and strictly positive so
             zero-rate iterations cannot trap Viterbi in an absorbing consensus collapse.
+            Computing log probabilities directly avoids float64 underflow (which previously
+            capped transition penalties at log(1e-300) = -690.78 for large rSPR distances).
         """
 
         trans_probs = [None]
@@ -668,7 +732,9 @@ class ARGBuilder(object):
                 lambda_rec = max(float(rec_rate) * opportunity_scale * tree_length, 1e-12)
                 # Smoothly map lambda_rec -> per-SPR probability p in (0, 0.5):
                 # equals lambda_rec in the small-rate limit, stays < 0.5 when lambda_rec >> 1.
-                p_spr = lambda_rec / (1.0 + 2.0 * lambda_rec)
+                p_spr = min(max(lambda_rec / (1.0 + 2.0 * lambda_rec), 1e-300), 1.0 - 1e-15)
+                log_p_spr = math.log(p_spr)
+                log_one_minus_p = math.log1p(-p_spr)
 
                 for j, tree_j in enumerate(trees):
                     if rSPR_array is not None:
@@ -677,12 +743,18 @@ class ARGBuilder(object):
                         rSPR = MAF.get_spr_dist(tree_i, tree_j)
 
                     if poisson_density:
-                        prob = float(poisson.pmf(rSPR, lambda_rec))
-                        if prob <= 0.0:
-                            prob = (1.0 - p_spr) * (p_spr ** rSPR)
-                        probs[i][j] = max(prob, 1e-300)
+                        log_prob = float(poisson.logpmf(rSPR, lambda_rec))
+                        if not math.isfinite(log_prob):
+                            log_prob = log_one_minus_p + float(rSPR) * log_p_spr
                     else:
-                        probs[i][j] = max((1.0 - p_spr) * (p_spr ** rSPR), 1e-300)
+                        log_prob = log_one_minus_p + float(rSPR) * log_p_spr
+
+                    if return_log:
+                        probs[i][j] = log_prob
+                    else:
+                        probs[i][j] = (
+                            max(math.exp(log_prob), 1e-300) if log_prob > -745.0 else 1e-300
+                        )
 
             trans_probs.append(probs)
 

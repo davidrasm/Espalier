@@ -15,7 +15,7 @@ import logging
 
 from Espalier.Utils import resolve_rng
 
-def viterbi(tree_trellis, trans_probs, like_array):
+def viterbi(tree_trellis, trans_probs, like_array, log_trans=False):
     
     """
         
@@ -24,8 +24,9 @@ def viterbi(tree_trellis, trans_probs, like_array):
         
         Parameters:     
            tree_trellis (list): list of TreeLists containting candidate tree states for each genomic region
-           trans_probs (3D array-like): transition probabilities where entry n,i,j contains prob of transitioning from tree i in region n-1 to tree j in region n
+           trans_probs (3D array-like): transition probabilities (or log-probabilities when log_trans=True) where entry n,i,j contains prob of transitioning from tree i in region n-1 to tree j in region n
            like_array (2D array-like): sequence likelihoods where entry n,i gives likelihood of sequence data in region n given tree i  
+           log_trans (bool): if True, trans_probs already contains log transition probabilities (prevents float64 underflow at large rSPR distances).
            
         Returns:     
            tree_path (list): selected tree path
@@ -52,14 +53,17 @@ def viterbi(tree_trellis, trans_probs, like_array):
             probs = []
             for prev_st in range(tree_states[loc-1]):
                 tp = float(trans_probs[loc][prev_st][st])
-                log_tp = np.log(tp) if tp > 0.0 else -np.inf
+                if log_trans:
+                    log_tp = tp
+                else:
+                    log_tp = np.log(tp) if tp > 0.0 else -np.inf
                 probs.append(state_probs[loc-1][prev_st] + log_tp)
-            path[loc][st] = np.argmax(probs) 
+            path[loc][st] = int(np.argmax(probs))
             state_probs[loc][st] = max(probs) + like_array[loc][st]
     
     # Select most likely state/tree for final region 
     final_probs = state_probs[-1][:tree_states[-1]]
-    best_st = np.argmax(final_probs) 
+    best_st = int(np.argmax(final_probs))
     opt = []
     opt.append(best_st)
     max_prob = final_probs[best_st]
@@ -69,7 +73,7 @@ def viterbi(tree_trellis, trans_probs, like_array):
     tree_path = []
     tree_path.append(tree_trellis[-1][best_st])
     for loc in range(segments - 2, -1, -1):
-        previous = path[loc+1][previous]
+        previous = int(path[loc+1][previous])
         opt.append(previous)
         tree_path.append(tree_trellis[loc][previous])
     
@@ -77,7 +81,11 @@ def viterbi(tree_trellis, trans_probs, like_array):
     tree_path = list(reversed(tree_path))
     opt = list(reversed(opt))
     
-    logging.info('The path of trees is ' + ' '.join(str(opt)) + ' with a path likelihood of %s' % max_prob)
+    logging.info(
+        'The path of trees is %s with a path likelihood of %s',
+        ' '.join(str(int(idx)) for idx in opt),
+        max_prob,
+    )
     
     return tree_path, opt
 
@@ -133,7 +141,7 @@ def _log_norm_probs(log_probs):
     return np.where(np.isfinite(arr), arr - log_z, -np.inf)
 
 
-def forward_back(tree_trellis, trans_probs, like_array, rng=None):
+def forward_back(tree_trellis, trans_probs, like_array, rng=None, log_trans=False):
     
     """
         
@@ -143,10 +151,11 @@ def forward_back(tree_trellis, trans_probs, like_array, rng=None):
         
         Parameters:     
            tree_trellis (list): list of TreeLists containting candidate tree states for each genomic region
-           trans_probs (3D array-like): transition probabilities where entry n,i,j contains prob of transitioning from tree i in region n-1 to tree j in region n
+           trans_probs (3D array-like): transition probabilities (or log-probabilities when log_trans=True) where entry n,i,j contains prob of transitioning from tree i in region n-1 to tree j in region n
            like_array (2D array-like): sequence likelihoods where entry n,i gives likelihood of sequence data in region n given tree i  
            rng (numpy.random.Generator): generator used to sample states. Defaults to the
                seeded generator from Utils so a sampled path is reproducible.
+           log_trans (bool): if True, trans_probs already contains log transition probabilities.
            
         Returns:     
            tree_path (list): sampled tree path
@@ -185,7 +194,11 @@ def forward_back(tree_trellis, trans_probs, like_array, rng=None):
             for prev_st in range(tree_states[loc-1]):
                 tp = float(trans_probs[loc][prev_st][st])
                 prev_lp = log_state_probs_norm[loc-1][prev_st]
-                if tp > 0.0 and np.isfinite(prev_lp):
+                if not np.isfinite(prev_lp):
+                    log_terms[prev_st] = -np.inf
+                elif log_trans:
+                    log_terms[prev_st] = prev_lp + tp if np.isfinite(tp) else -np.inf
+                elif tp > 0.0:
                     log_terms[prev_st] = prev_lp + np.log(tp)
                 else:
                     log_terms[prev_st] = -np.inf
@@ -209,7 +222,7 @@ def forward_back(tree_trellis, trans_probs, like_array, rng=None):
         final_probs = np.full(tree_states[-1], 1.0 / tree_states[-1], dtype=float)
     else:
         final_probs = final_probs / final_sum
-    chosen_st = rng.choice(list(range(tree_states[-1])), 1, p=final_probs)[0]
+    chosen_st = int(rng.choice(list(range(tree_states[-1])), 1, p=final_probs)[0])
     opt = []
     opt.append(chosen_st)
  
@@ -223,7 +236,11 @@ def forward_back(tree_trellis, trans_probs, like_array, rng=None):
         for st in range(tree_states[loc]):
             tp = float(trans_probs[loc+1][st][previous])
             st_lp = log_state_probs_norm[loc][st]
-            if tp > 0.0 and np.isfinite(st_lp):
+            if not np.isfinite(st_lp):
+                log_weights[st] = -np.inf
+            elif log_trans:
+                log_weights[st] = st_lp + tp if np.isfinite(tp) else -np.inf
+            elif tp > 0.0:
                 log_weights[st] = st_lp + np.log(tp)
             else:
                 log_weights[st] = -np.inf
@@ -236,14 +253,22 @@ def forward_back(tree_trellis, trans_probs, like_array, rng=None):
                 W = fallback / fsum
             else:
                 W = np.full(tree_states[loc], 1.0 / tree_states[loc], dtype=float)
-        k = rng.choice(list(range(tree_states[loc])), 1, p=W)[0]
+        k = int(rng.choice(list(range(tree_states[loc])), 1, p=W)[0])
         tprob = float(trans_probs[loc+1][k][previous])
         previous = k
-        back_prob += like_array[loc][previous] + (np.log(tprob) if tprob > 0.0 else -np.inf)
+        if log_trans:
+            log_tprob = tprob
+        else:
+            log_tprob = np.log(tprob) if tprob > 0.0 else -np.inf
+        back_prob += like_array[loc][previous] + log_tprob
         opt.append(previous)
         tree_path.append(tree_trellis[loc][previous])
     
-    logging.info('The path of sampled trees is ' + ' '.join(str(opt)) + ' with a max path likelihood of %s' % back_prob)
+    logging.info(
+        'The path of sampled trees is %s with a max path likelihood of %s',
+        ' '.join(str(int(idx)) for idx in reversed(opt)),
+        back_prob,
+    )
     
     return list(reversed(tree_path))
 

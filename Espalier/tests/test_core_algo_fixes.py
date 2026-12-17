@@ -701,3 +701,292 @@ def test_utils_dead_code_removed_and_file_handles_closed(tmp_path):
     assert lines[0] == "4"
     assert len(lines) == 5
     assert rate_path.read_text().strip() == "0.001"
+
+
+# ---------------------------------------------------------------------------
+# 8. Round 2 fixes (from BCoV deep-tree / large-rSPR / memory & scaling findings)
+# ---------------------------------------------------------------------------
+
+
+def _make_ladder_tree(n_leaves, ns=None, move_tip=False):
+    """Build a depth-(n_leaves - 1) caterpillar tree iteratively."""
+    if ns is None:
+        ns = dendropy.TaxonNamespace([f"t{i}" for i in range(n_leaves)])
+    tree = dendropy.Tree(taxon_namespace=ns, is_rooted=True)
+    order = list(range(n_leaves))
+    if move_tip and n_leaves >= 4:
+        # Single SPR: detach tip 0 and reinsert below tip 2
+        tip = order.pop(0)
+        order.insert(2, tip)
+    curr = tree.seed_node
+    for idx in range(n_leaves - 1):
+        leaf = curr.new_child(taxon=ns[order[idx]], edge_length=0.01)
+        leaf._tip_age = float(idx)
+        nxt = curr.new_child(edge_length=0.01)
+        curr = nxt
+    curr.taxon = ns[order[-1]]
+    curr._tip_age = float(n_leaves - 1)
+    return tree
+
+
+def test_iterative_clone_tree_handles_depth_350_without_recursion_error():
+    n = 350
+    ns = dendropy.TaxonNamespace([f"t{i}" for i in range(n)])
+    deep_ref = _make_ladder_tree(n, ns=ns, move_tip=False)
+    deep_alt = _make_ladder_tree(n, ns=ns, move_tip=True)
+    deep_ref.seed_node.age = 3.5
+
+    # Confirm raw DendroPy recursive clone(depth=2) hits RecursionError at depth=350
+    with pytest.raises(RecursionError):
+        deep_ref.clone(depth=2)
+
+    cloned = TreeOps.clone_tree(deep_ref)
+    assert cloned is not deep_ref
+    assert cloned.taxon_namespace is ns
+    assert cloned.is_rooted is True
+    assert cloned.seed_node.age == 3.5
+    assert cloned.as_string(schema="newick", suppress_annotations=True) == deep_ref.as_string(
+        schema="newick", suppress_annotations=True
+    )
+    # Preserves _tip_age on leaves and does not alias original nodes
+    orig_tip_ages = {lf.taxon.label: lf._tip_age for lf in deep_ref.leaf_node_iter()}
+    clone_tip_ages = {lf.taxon.label: lf._tip_age for lf in cloned.leaf_node_iter()}
+    assert clone_tip_ages == orig_tip_ages
+    cloned.seed_node.child_nodes()[0].edge.length = 9.99
+    assert deep_ref.seed_node.child_nodes()[0].edge.length == pytest.approx(0.01)
+
+    # TreeList iterative cloning and MAF.get_maf_4cut both succeed on depth-350 trees
+    cloned_list = TreeOps.clone_tree_list(dendropy.TreeList([deep_ref, deep_alt], taxon_namespace=ns))
+    assert len(cloned_list) == 2
+    maf = MAF.get_maf_4cut(deep_ref, deep_alt)
+    assert len(maf) == 2  # single SPR swap at top of depth-350 ladder
+
+
+def test_log_space_recomb_trans_probs_avoid_underflow_cap_at_large_rspr(caplog):
+    import logging
+    from collections import namedtuple
+    from Espalier.Viterbi import viterbi
+
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D"])
+    t0 = _tree("((A:0.2,B:0.2):0.3,(C:0.2,D:0.2):0.3);", ns)
+    builder = ARGBuilder(reconciler=None, raxml=None, max_sample_size=4)
+    Segment = namedtuple("Segment", "start end length")
+    builder.segments = [Segment(0, 1000, 1000), Segment(1000, 2000, 1000)]
+
+    # 3 candidate states in segment 1 with rSPR distances 0, 170, and 600 from segment 0 state 0
+    trellis = [[t0], [t0, t0, t0]]
+    rspr_array = [None, np.array([[0.0, 170.0, 600.0]])]
+
+    log_trans = builder._get_recomb_trans_probs(
+        trellis, rec_rate=1e-5, rSPR_array=rspr_array, return_log=True
+    )
+    # Must NOT be capped at log(1e-300) = -690.78!
+    lp_0, lp_170, lp_600 = log_trans[1][0]
+    assert lp_0 > lp_170 > lp_600
+    assert lp_600 < -2000.0
+    assert lp_170 - lp_600 > 1500.0
+
+    # Under log_trans=True, a noisy rSPR=600 tree with +500 logL over rSPR=170 must NOT beat rSPR=170
+    # (under old 1e-300 clamp, both had transition penalty -690.78 so rSPR=600 wrongly won!).
+    like_array = [[0.0], [-5000.0, -1000.0, -500.0]]
+    with caplog.at_level(logging.INFO):
+        _path, opt = viterbi(trellis, log_trans, like_array, log_trans=True)
+    assert opt == [0, 1]
+    # Verify Viterbi logging prints clean space-separated indices (not spaced characters "[ 0 ,  1 ]")
+    assert any("The path of trees is 0 1 with a path likelihood" in rec.message for rec in caplog.records)
+
+
+def test_reconciler_compact_cache_bounded_fasta_precomputed_leaf_sets_and_site_trimming(
+    tmp_path, monkeypatch
+):
+    from Bio import SeqIO
+    import Espalier.Reconciler as RecMod
+    from Espalier.Reconciler import _tree_state_digest, tree_state_key
+
+    ns = dendropy.TaxonNamespace(list("ABCDEFGH"))
+    ref = _tree(
+        "(((A:0.05,B:0.05):0.05,(C:0.05,D:0.05):0.05):0.10,((E:0.05,F:0.05):0.05,(G:0.05,H:0.05):0.05):0.10);",
+        ns,
+    )
+    alt = _tree(
+        "(((A:0.05,E:0.05):0.05,(C:0.05,G:0.05):0.05):0.10,((B:0.05,F:0.05):0.05,(D:0.05,H:0.05):0.05):0.10);",
+        ns,
+    )
+    maf = MAF.get_maf_4cut(ref, alt)
+    assert len(maf) >= 4  # multi-level MAF
+
+    # Verify digest equivalence and sibling-order invariance
+    ref_swapped = TreeOps.clone_tree(ref)
+    for nd in ref_swapped.preorder_node_iter():
+        nd.set_child_nodes(list(reversed(nd.child_nodes())))
+    assert tree_state_key(ref) == tree_state_key(ref_swapped)
+    assert _tree_state_digest(ref) == _tree_state_digest(ref_swapped)
+    assert len(_tree_state_digest(ref)) == 16
+    assert _tree_state_digest(ref) != _tree_state_digest(alt)
+
+    # 3000-bp alignment; reconciling segment [2000, 3000) with prior_gamma=0.1 gives weight < 1e-12
+    # for sites [0, ~1723), so subset FASTAs must be trimmed well below 3000 bp.
+    seq_file = tmp_path / "concat.fasta"
+    bases = "ACGT" * 750
+    seq_file.write_text("".join(f">{t}\n{bases}\n" for t in "ABCDEFGH"))
+
+    observed = {"fasta_lengths": [], "max_files_in_active_dir": 0}
+
+    class _InspectingRAxML:
+        def get_site_likelihoods_batch(self, trees, subset_seq_file, **_kw):
+            records = list(SeqIO.parse(subset_seq_file, "fasta"))
+            seq_len = len(records[0].seq)
+            observed["fasta_lengths"].append(seq_len)
+            active_dir = tmp_path / "rec_tmp"
+            # Count all .fasta files anywhere under rec_tmp (should be <= 1 active file!)
+            fasta_count = sum(1 for _ in active_dir.rglob("*.fasta"))
+            observed["max_files_in_active_dir"] = max(observed["max_files_in_active_dir"], fasta_count)
+            # Site-specific deterministic logL depending on base at each position
+            per_site = np.array([-1.0 if ch in "AT" else -2.0 for ch in str(records[0].seq)], dtype=float)
+            return [per_site.copy() for _ in trees]
+
+    # Count _postorder_leaf_sets calls on ref and alt specifically
+    orig_leaf_sets = RecMod._postorder_leaf_sets
+    guide_calls = {"ref": 0, "alt": 0}
+
+    def _counting_leaf_sets(tree):
+        if tree is ref:
+            guide_calls["ref"] += 1
+        elif tree is alt:
+            guide_calls["alt"] += 1
+        return orig_leaf_sets(tree)
+
+    monkeypatch.setattr(RecMod, "_postorder_leaf_sets", _counting_leaf_sets)
+
+    rec_tmp = tmp_path / "rec_tmp"
+    rec = Reconciler(
+        _InspectingRAxML(),
+        lower_bound_ratio=0.1,
+        prior_gamma=0.1,
+        beam_width=16,
+        temp_dir=str(rec_tmp),
+    )
+    sampled = rec(ref, alt, TreeOps.clone_tree_list(maf), str(seq_file), start_pos=2000, end_pos=3000)
+    assert sampled
+
+    # 1. Cache keys are compact 16-byte blake2b digests
+    assert len(rec._score_cache) > 0
+    assert all(isinstance(k, bytes) and len(k) == 16 for k in rec._score_cache.keys())
+
+    # 2. Bounded disk: at most 1 subset FASTA active during run, and 0 files left after return
+    assert observed["max_files_in_active_dir"] == 1
+    assert list(rec_tmp.iterdir()) == []
+
+    # 3. Guide tree leaf sets precomputed exactly once each
+    assert guide_calls["ref"] == 1
+    assert guide_calls["alt"] == 1
+
+    # 4. Zero-weight flanking sites were trimmed (< 1400 bp vs 3000 bp) and weighted logL matches untrimmed
+    assert observed["fasta_lengths"]
+    assert all(length < 1400 for length in observed["fasta_lengths"])
+    full_per_site = np.array([-1.0 if ch in "AT" else -2.0 for ch in bases], dtype=float)
+    full_weights = np.ones(3000, dtype=float)
+    full_weights[:2000] = np.exp(-0.1 * np.abs(np.arange(0, 2000) - 2000))
+    expected_full_score = float(np.dot(full_per_site, full_weights))
+    assert sampled[0].like == pytest.approx(expected_full_score, abs=1e-9)
+
+
+def test_argbuilder_get_like_array_scales_substitution_scoring_clones_without_mutation(tmp_path):
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D"])
+    # Identical topology at 5x different evolutionary rates: ML length ~2.5, Consensus length ~0.5
+    ml_tree = _tree("((A:0.5,B:0.5):0.25,(C:0.5,D:0.5):0.25);", ns)
+    cons_tree = _tree("((A:0.1,B:0.1):0.05,(C:0.1,D:0.1):0.05);", ns)
+    reconciled_tree = _tree("((A:0.2,B:0.2):0.10,(C:0.2,D:0.2):0.10);", ns)
+    orig_cons_len = cons_tree.length()
+    orig_rec_len = reconciled_tree.length()
+    ml_len = ml_tree.length()
+
+    seq_file = tmp_path / "seg0.fa"
+    seq_file.write_text(">A\nAAAA\n>B\nAAAA\n>C\nTTTT\n>D\nTTTT\n")
+
+    scored_lengths = []
+
+    class _LengthSensitiveRAxML:
+        def get_tree_likelihoods_batch(self, trees, _seq, **_kw):
+            # Penalize any deviation from ml_len (simulating --opt-branches off rate mismatch)
+            out = []
+            for tr in trees:
+                length = float(tr.length())
+                scored_lengths.append(length)
+                out.append(-100.0 - 50.0 * abs(length - ml_len))
+            return out
+
+    builder = ARGBuilder(
+        reconciler=None,
+        raxml=_LengthSensitiveRAxML(),
+        tree_units="substitutions",
+        temp_dir=str(tmp_path),
+    )
+    likes = builder._get_like_array([str(seq_file)], [[reconciled_tree, ml_tree, cons_tree]])
+
+    # All three trees were scored at ml_len (~2.5), receiving identical likelihoods (-100.0)
+    assert all(length == pytest.approx(ml_len, rel=1e-6) for length in scored_lengths)
+    assert likes[0] == pytest.approx([-100.0, -100.0, -100.0], abs=1e-9)
+
+    # Stored trees in tree_array must NOT have been mutated!
+    assert cons_tree.length() == pytest.approx(orig_cons_len, abs=1e-12)
+    assert reconciled_tree.length() == pytest.approx(orig_rec_len, abs=1e-12)
+    assert ml_tree.length() == pytest.approx(ml_len, abs=1e-12)
+
+
+def test_maf_fallback_unrooted_does_not_spin_loop():
+    import time
+
+    ns = dendropy.TaxonNamespace(list("abcdef"))
+    t1 = _tree("((a:0.1,b:0.1):0.2,(c:0.1,d:0.1):0.2,(e:0.1,f:0.1):0.2);", ns, rooting="force-unrooted")
+    t2 = _tree("((a:0.1,c:0.1):0.2,(b:0.1,d:0.1):0.2,(e:0.1,f:0.1):0.2);", ns, rooting="force-unrooted")
+
+    t0 = time.perf_counter()
+    maf = MAF.get_maf_4cut(t1, t2)
+    elapsed = time.perf_counter() - t0
+    assert len(maf) >= 1
+    assert elapsed < 0.2, f"Unrooted fallback spun unexpectedly long ({elapsed:.3f}s)"
+
+
+@pytest.mark.requires_raxml
+def test_reconciler_site_trimming_and_divergence_scaling_parity_with_raxml(tmp_path):
+    from Espalier.RAxML import RAxMLRunner
+    from Espalier.tests.conftest import has_raxml
+
+    if not has_raxml():
+        pytest.skip("raxml-ng is required")
+
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D"])
+    ref = _tree("((A:0.05,B:0.05):0.05,(C:0.05,D:0.05):0.05);", ns)
+    alt = _tree("((A:0.05,C:0.05):0.05,(B:0.05,D:0.05):0.05);", ns)
+    rng = np.random.default_rng(1234)
+    alphabet = np.array(list("ACGT"))
+    seqs = {t: "".join(alphabet[rng.integers(0, 4, 2000)]) for t in ("A", "B", "C", "D")}
+    fa = tmp_path / "concat.fa"
+    fa.write_text("".join(f">{t}\n{seqs[t]}\n" for t in ("A", "B", "C", "D")))
+
+    raxml = RAxMLRunner(temp_dir=str(tmp_path))
+    rec = Reconciler(raxml, lower_bound_ratio=0.0, prior_gamma=0.1, temp_dir=str(tmp_path))
+    maf = MAF.get_maf_4cut(ref, alt)
+    sampled = rec(ref, alt, TreeOps.clone_tree_list(maf), str(fa), start_pos=1500, end_pos=2000)
+    assert sampled
+
+    # Compare every sampled tree's trimmed score against full untrimmed raxml-ng site logLs
+    full_weights = np.ones(2000, dtype=float)
+    full_weights[:1500] = np.exp(-0.1 * np.abs(np.arange(0, 1500) - 1500))
+    full_site_likes = raxml.get_site_likelihoods_batch([nd.tree for nd in sampled], str(fa))
+    for nd, full_ll in zip(sampled, full_site_likes):
+        expected = float(np.dot(full_ll, full_weights))
+        assert nd.like == pytest.approx(expected, abs=1e-8)
+
+    # Verify ARGBuilder._get_like_array removes 5x branch-length rate-heterogeneity bias on identical topology
+    ml_fast = _tree("((A:0.25,B:0.25):0.25,(C:0.25,D:0.25):0.25);", ns)
+    cons_slow = _tree("((A:0.05,B:0.05):0.05,(C:0.05,D:0.05):0.05);", ns)
+    orig_slow_len = cons_slow.length()
+    seg_fa = tmp_path / "seg.fa"
+    seg_fa.write_text("".join(f">{t}\n{seqs[t][1500:]}\n" for t in ("A", "B", "C", "D")))
+    builder = ARGBuilder(rec, raxml, tree_units="substitutions", temp_dir=str(tmp_path))
+    likes = builder._get_like_array([str(seg_fa)], [[ml_fast, cons_slow]])
+    assert likes[0][0] == pytest.approx(likes[0][1], abs=1e-6)
+    assert cons_slow.length() == pytest.approx(orig_slow_len, abs=1e-12)
+

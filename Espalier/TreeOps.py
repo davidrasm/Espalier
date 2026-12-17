@@ -19,6 +19,53 @@ from Espalier.TreeTime import TREE_UNITS_SUBSTITUTIONS, calc_consistent_node_age
     Functions for operating on tree topologies including SPR moves
 """
 
+_NODE_CLONE_ATTRS = ("age", "height", "_tip_age", "concordant", "locked")
+
+
+def clone_tree(tree):
+    """Iteratively clone a DendroPy Tree sharing its taxon_namespace.
+
+    Avoids Python recursion limits on deep ladderized trees (depth > ~200) where
+    ``tree.clone(depth=2)`` raises ``RecursionError`` in ``copy.deepcopy``, while
+    preserving topology, sibling order, taxa, node/edge labels, branch lengths,
+    rooting, and standard Espalier node/edge attributes.
+    """
+    new_tree = dendropy.Tree(taxon_namespace=tree.taxon_namespace)
+    new_tree.is_rooted = tree.is_rooted
+    new_tree.label = tree.label
+    if tree.seed_node is None:
+        return new_tree
+
+    stack = [(tree.seed_node, new_tree.seed_node)]
+    while stack:
+        src, dst = stack.pop()
+        dst.taxon = src.taxon
+        dst.label = src.label
+        src_edge = src.edge
+        dst_edge = dst.edge
+        if src_edge is not None and dst_edge is not None:
+            dst_edge.length = src_edge.length
+            dst_edge.label = src_edge.label
+            if hasattr(src_edge, "concordant"):
+                dst_edge.concordant = src_edge.concordant
+        for attr in _NODE_CLONE_ATTRS:
+            if hasattr(src, attr):
+                setattr(dst, attr, getattr(src, attr))
+        children = src.child_nodes()
+        if children:
+            pairs = [(ch, dst.new_child()) for ch in children]
+            stack.extend(reversed(pairs))
+
+    return new_tree
+
+
+def clone_tree_list(trees):
+    """Iteratively clone a DendroPy TreeList without triggering recursive deepcopy."""
+    return dendropy.TreeList(
+        [clone_tree(tr) for tr in trees],
+        taxon_namespace=getattr(trees, "taxon_namespace", None),
+    )
+
 def extract_subtree(tree,node):
     
     """

@@ -12,9 +12,11 @@
 
 from collections import OrderedDict
 import gc
+import hashlib
 import logging
 import math
 import os
+import tempfile
 
 from Bio import SeqIO
 from Bio.SeqRecord import SeqRecord
@@ -91,6 +93,29 @@ def tree_state_key(tree):
     return (bool(tree.is_rooted), keys[tree.seed_node])
 
 
+def _tree_state_digest(tree):
+    """Compact 16-byte blake2b digest of a tree's exact rooted state (invariant to sibling order)."""
+    node_digests = {}
+    for node in tree.postorder_node_iter():
+        h = hashlib.blake2b(digest_size=16)
+        if node.is_leaf():
+            label = str(node.taxon.label) if node.taxon is not None else ""
+            h.update(b"L:")
+            h.update(label.encode("utf-8"))
+        else:
+            h.update(b"N:")
+            for ch_digest in sorted(node_digests[ch] for ch in node.child_node_iter()):
+                h.update(ch_digest)
+        h.update(b":")
+        h.update(_length_key(node.edge_length).encode("ascii"))
+        node_digests[node] = h.digest()
+    root_h = hashlib.blake2b(digest_size=16)
+    root_h.update(b"1" if tree.is_rooted else b"0")
+    if tree.seed_node is not None:
+        root_h.update(node_digests[tree.seed_node])
+    return root_h.digest()
+
+
 class Reconciler(object):
 
     """
@@ -144,19 +169,45 @@ class Reconciler(object):
         self.clock_rate = kwargs.get('clock_rate', None)
         self._active_branch_scale = 1.0
         self._sequence_file_cache = {}
+        self._active_temp_dir = None
+        self._active_subset_seq_key = None
+        self._active_subset_seq_file = None
+        self._guide_ref = None
+        self._ref_leaf_sets = None
+        self._guide_alt = None
+        self._alt_leaf_sets = None
+        self._active_site_slice = None
+        self._untrimmed_seq_length = None
         self._score_cache = OrderedDict()
 
     def _get_subset_seq_file(self, tree, seq_dict):
-        os.makedirs(self.temp_dir, exist_ok=True)
+        run_temp_dir = self._active_temp_dir or self.temp_dir
+        os.makedirs(run_temp_dir, exist_ok=True)
         sequence_key = tuple(sorted(nd.taxon.label for nd in tree.leaf_node_iter()))
-        temp_seq_file = self._sequence_file_cache.get(sequence_key)
-        if temp_seq_file is None:
-            temp_seq_file = os.path.join(
-                self.temp_dir, f'temp_seqs_{len(self._sequence_file_cache)}.fasta'
-            )
-            temp_records = [seq_dict[label] for label in sequence_key]
-            SeqIO.write(temp_records, temp_seq_file, "fasta")
-            self._sequence_file_cache[sequence_key] = temp_seq_file
+        if (
+            self._active_subset_seq_key == sequence_key
+            and self._active_subset_seq_file is not None
+            and os.path.exists(self._active_subset_seq_file)
+        ):
+            return self._active_subset_seq_file
+
+        # Unlink any prior level's subset alignment if writing to a different path,
+        # and reuse a single active path so disk usage stays bounded to one alignment.
+        temp_seq_file = os.path.join(run_temp_dir, 'temp_seqs_active.fasta')
+        if (
+            self._active_subset_seq_file is not None
+            and self._active_subset_seq_file != temp_seq_file
+            and os.path.exists(self._active_subset_seq_file)
+        ):
+            try:
+                os.remove(self._active_subset_seq_file)
+            except OSError:
+                pass
+        temp_records = [seq_dict[label] for label in sequence_key]
+        SeqIO.write(temp_records, temp_seq_file, "fasta")
+        self._active_subset_seq_key = sequence_key
+        self._active_subset_seq_file = temp_seq_file
+        self._sequence_file_cache = {sequence_key: temp_seq_file}
         return temp_seq_file
 
     def _cache_get(self, key):
@@ -178,7 +229,16 @@ class Reconciler(object):
     def _reduce_site_likelihoods(self, site_likes, site_weights):
         if site_weights is None:
             return float(np.sum(site_likes))
-        return float(np.dot(site_likes, site_weights))
+        arr = np.asarray(site_likes, dtype=float)
+        if (
+            arr.size != site_weights.size
+            and self._active_site_slice is not None
+            and self._untrimmed_seq_length is not None
+            and arr.size == self._untrimmed_seq_length
+        ):
+            s0, s1 = self._active_site_slice
+            arr = arr[s0:s1]
+        return float(np.dot(arr, site_weights))
 
     def _select_pair_branches(
         self, rec_tree_ref, ref_like, ref_key, rec_tree_alt, alt_like, alt_key
@@ -207,13 +267,19 @@ class Reconciler(object):
         rec_tree = parent.tree
 
         logging.debug("Finding attachment edges")
-        attachment_edge_alt = find_attachment_edge(rec_tree, alt, sub_tree)
-        rec_tree_clone = rec_tree.clone(depth=2)
-        attachment_edge_ref = find_attachment_edge(rec_tree_clone, ref, sub_tree)
+        alt_leaf_sets = self._alt_leaf_sets if self._guide_alt is alt else None
+        ref_leaf_sets = self._ref_leaf_sets if self._guide_ref is ref else None
+        attachment_edge_alt = find_attachment_edge(
+            rec_tree, alt, sub_tree, guide_leaf_sets=alt_leaf_sets
+        )
+        rec_tree_clone = TreeOps.clone_tree(rec_tree)
+        attachment_edge_ref = find_attachment_edge(
+            rec_tree_clone, ref, sub_tree, guide_leaf_sets=ref_leaf_sets
+        )
 
         logging.debug("Attaching subtrees")
-        sub_tree_clone = sub_tree.clone(depth=2)
-        sub_tree_2 = sub_tree.clone(depth=2)
+        sub_tree_clone = TreeOps.clone_tree(sub_tree)
+        sub_tree_2 = TreeOps.clone_tree(sub_tree)
         rec_tree_ref = attach_subtree(
             rec_tree_clone, sub_tree_clone, ref, attachment_edge_ref, tree_units=self.tree_units
         )
@@ -278,9 +344,13 @@ class Reconciler(object):
         if not end_pos:
             end_pos = total_length
 
-        # Precompute site discount weights once per reconciliation call.
+        # Precompute site discount weights once per reconciliation call and trim
+        # zero-weight flanking sites (weight <= 1e-12) when prior_gamma > 0 so
+        # dead flanking segments are not written or scored in RAxML.
         left_dists = np.abs(np.arange(0, start_pos) - start_pos)
         right_dists = np.abs(np.arange(end_pos, total_length) - end_pos)
+        self._active_site_slice = (0, total_length)
+        self._untrimmed_seq_length = total_length
         if self.prior_gamma == 0.0:
             site_weights = None
         else:
@@ -289,8 +359,34 @@ class Reconciler(object):
                 site_weights[:start_pos] = np.exp(-self.prior_gamma * left_dists)
             if end_pos < total_length:
                 site_weights[end_pos:] = np.exp(-self.prior_gamma * right_dists)
+            if self.prior_gamma > 0.0:
+                active_idx = np.flatnonzero(site_weights > 1e-12)
+                if active_idx.size > 0:
+                    active_start = int(active_idx[0])
+                    active_end = int(active_idx[-1]) + 1
+                    if active_start > 0 or active_end < total_length:
+                        self._active_site_slice = (active_start, active_end)
+                        trimmed_records = {}
+                        for alias, rec in seq_dict.items():
+                            rec_id = rec.id
+                            if rec_id not in trimmed_records:
+                                trimmed_records[rec_id] = SeqRecord(
+                                    rec.seq[active_start:active_end],
+                                    id=rec.id,
+                                    name=rec.name,
+                                    description=rec.description,
+                                )
+                            seq_dict[alias] = trimmed_records[rec_id]
+                        site_weights = site_weights[active_start:active_end]
+                        start_pos = start_pos - active_start
+                        end_pos = end_pos - active_start
+                        trimmed_len = active_end - active_start
+                        left_dists = np.abs(np.arange(0, start_pos) - start_pos)
+                        right_dists = np.abs(np.arange(end_pos, trimmed_len) - end_pos)
 
         self._sequence_file_cache = {}
+        self._active_subset_seq_key = None
+        self._active_subset_seq_file = None
         self._score_cache = OrderedDict()
 
         # For dated trees (years/generations), scale branches into substitutions/site
@@ -325,7 +421,7 @@ class Reconciler(object):
         logging.info("Starting regrafting")
         logging.info("Subtrees in MAF: %s", str(len(maf)))
 
-        root_tree = maf[0].clone(depth=2)
+        root_tree = TreeOps.clone_tree(maf[0])
         if self.canonicalize:
             canonicalize_tree(root_tree)
         root = ReconciledTree(parent=None, tree=root_tree, index=0)
@@ -348,211 +444,234 @@ class Reconciler(object):
         )
         deduplicate_active = self.deduplicate and (self._deduplicate_explicit or not custom_scorer)
 
-        while frontier:
+        # Precompute guide tree leaf sets once per reconciliation call instead of
+        # re-traversing ref and alt for every candidate edge search.
+        self._guide_ref = ref
+        self._ref_leaf_sets = _postorder_leaf_sets(ref)
+        self._guide_alt = alt
+        self._alt_leaf_sets = _postorder_leaf_sets(alt)
+        os.makedirs(self.temp_dir, exist_ok=True)
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="espalier_rec_", dir=self.temp_dir
+            ) as run_temp_dir:
+                self._active_temp_dir = run_temp_dir
+                while frontier:
 
-            if frontier[0].index + 1 == len(maf):
-                for parent in frontier:
-                    nodes_visited += 1
-                    if len(parent.tree) != len(ref):
-                        logging.warning("Trees of unequal size found!!")
-                    parent.source = 'Reconciled'
-                    sampled_trees.append(parent)
-                    logging.debug("Reached tip node in search tree. Output tree #: %s", str(len(sampled_trees)))
-                break
-
-            next_frontier = []
-            maf_index = frontier[0].index + 1
-            sub_tree = maf[maf_index]
-
-            if self.max_search_nodes:
-                remaining_budget = max(0, int(self.max_search_nodes) - nodes_visited)
-                if remaining_budget == 0:
-                    budget_exhausted = True
-                    break
-                to_expand = frontier[:remaining_budget]
-                unexpanded = frontier[remaining_budget:]
-            else:
-                to_expand = frontier
-                unexpanded = []
-
-            if use_batched:
-                pairs = []
-                unique_to_score = OrderedDict()
-                for parent in to_expand:
-                    nodes_visited += 1
-                    if nodes_visited % 10 == 0:
-                        logging.info("Processing next search node : %s", str(nodes_visited))
-                    rec_tree_ref, rec_tree_alt = self._build_candidate_pair(parent, sub_tree, ref, alt)
-                    ref_key = tree_state_key(rec_tree_ref)
-                    alt_key = tree_state_key(rec_tree_alt)
-                    pairs.append((parent, rec_tree_ref, ref_key, rec_tree_alt, alt_key))
-                    if self._cache_get(ref_key) is None and ref_key not in unique_to_score:
-                        unique_to_score[ref_key] = rec_tree_ref
-                    if (
-                        (not deduplicate_active or alt_key != ref_key)
-                        and self._cache_get(alt_key) is None
-                        and alt_key not in unique_to_score
-                    ):
-                        unique_to_score[alt_key] = rec_tree_alt
-
-                if unique_to_score:
-                    keys_list = list(unique_to_score.keys())
-                    trees_list = list(unique_to_score.values())
-                    scores = self._score_tree_batch(trees_list, seq_dict, site_weights)
-                    for key, score in zip(keys_list, scores):
-                        self._cache_put(key, score)
-
-                seen_states = {}
-                for parent, rec_tree_ref, ref_key, rec_tree_alt, alt_key in pairs:
-                    ref_like = self._cache_get(ref_key)
-                    if deduplicate_active and alt_key == ref_key:
-                        alt_like = ref_like
-                        candidates = [(rec_tree_ref, ref_like, ref_key, "ref")]
-                    else:
-                        alt_like = self._cache_get(alt_key)
-                        candidates = self._select_pair_branches(
-                            rec_tree_ref, ref_like, ref_key, rec_tree_alt, alt_like, alt_key
-                        )
-
-                    parent_alt_steps = int(getattr(parent, "alt_steps", 0))
-                    for cand_tree, cand_like, cand_key, branch_kind in candidates:
-                        if branch_kind == "ref":
-                            ref_count += 1
-                            child_alt_steps = parent_alt_steps
-                        else:
-                            alt_count += 1
-                            child_alt_steps = parent_alt_steps + 1
-                        child = ReconciledTree(
-                            parent=None,
-                            tree=cand_tree,
-                            index=maf_index,
-                            like=cand_like,
-                            alt_steps=child_alt_steps,
-                        )
-                        if deduplicate_active:
-                            existing = seen_states.get(cand_key)
-                            if existing is not None:
-                                dedup_merged += 1
-                                if (cand_like, -child_alt_steps) > (
-                                    existing.like,
-                                    -int(getattr(existing, "alt_steps", 0)),
-                                ):
-                                    seen_states[cand_key] = child
-                            else:
-                                seen_states[cand_key] = child
-                        else:
-                            next_frontier.append(child)
-
-                if deduplicate_active:
-                    next_frontier = list(seen_states.values())
-
-                if unexpanded:
-                    next_frontier.extend(unexpanded)
-                    budget_exhausted = True
-                    frontier = next_frontier
-                    break
-
-            else:
-                seen_states = {}
-                for position, parent in enumerate(frontier):
-                    maf_index = parent.index + 1
-
-                    if maf_index == len(maf):
-                        nodes_visited += 1
-                        if len(parent.tree) != len(ref):
-                            logging.warning("Trees of unequal size found!!")
-                        parent.source = 'Reconciled'
-                        sampled_trees.append(parent)
-                        logging.debug("Reached tip node in search tree. Output tree #: %s", str(len(sampled_trees)))
-                        continue
-
-                    if self.max_search_nodes and nodes_visited >= self.max_search_nodes:
-                        next_frontier.extend(frontier[position:])
-                        budget_exhausted = True
+                    if frontier[0].index + 1 == len(maf):
+                        for parent in frontier:
+                            nodes_visited += 1
+                            if len(parent.tree) != len(ref):
+                                logging.warning("Trees of unequal size found!!")
+                            parent.source = 'Reconciled'
+                            sampled_trees.append(parent)
+                            logging.debug("Reached tip node in search tree. Output tree #: %s", str(len(sampled_trees)))
                         break
 
-                    nodes_visited += 1
-                    if nodes_visited % 10 == 0:
-                        logging.info("Processing next search node : %s", str(nodes_visited))
+                    next_frontier = []
+                    maf_index = frontier[0].index + 1
+                    sub_tree = maf[maf_index]
 
-                    rec_tree_ref, ref_like, rec_tree_alt, alt_like = self._score_candidates(
-                        parent, maf[maf_index], ref, alt, seq_dict, start_pos, end_pos, left_dists, right_dists
-                    )
+                    if self.max_search_nodes:
+                        remaining_budget = max(0, int(self.max_search_nodes) - nodes_visited)
+                        if remaining_budget == 0:
+                            budget_exhausted = True
+                            break
+                        to_expand = frontier[:remaining_budget]
+                        unexpanded = frontier[remaining_budget:]
+                    else:
+                        to_expand = frontier
+                        unexpanded = []
 
-                    logging.debug("Updating search tree")
+                    if use_batched:
+                        pairs = []
+                        unique_to_score = OrderedDict()
+                        for parent in to_expand:
+                            nodes_visited += 1
+                            if nodes_visited % 10 == 0:
+                                logging.info("Processing next search node : %s", str(nodes_visited))
+                            rec_tree_ref, rec_tree_alt = self._build_candidate_pair(parent, sub_tree, ref, alt)
+                            ref_key = _tree_state_digest(rec_tree_ref)
+                            alt_key = _tree_state_digest(rec_tree_alt)
+                            pairs.append((parent, rec_tree_ref, ref_key, rec_tree_alt, alt_key))
+                            if self._cache_get(ref_key) is None and ref_key not in unique_to_score:
+                                unique_to_score[ref_key] = rec_tree_ref
+                            if (
+                                (not deduplicate_active or alt_key != ref_key)
+                                and self._cache_get(alt_key) is None
+                                and alt_key not in unique_to_score
+                            ):
+                                unique_to_score[alt_key] = rec_tree_alt
 
-                    chosen = self._select_pair_branches(
-                        rec_tree_ref, ref_like, None, rec_tree_alt, alt_like, None
-                    )
+                        if unique_to_score:
+                            keys_list = list(unique_to_score.keys())
+                            trees_list = list(unique_to_score.values())
+                            scores = self._score_tree_batch(trees_list, seq_dict, site_weights)
+                            for key, score in zip(keys_list, scores):
+                                self._cache_put(key, score)
 
-                    parent_alt_steps = int(getattr(parent, "alt_steps", 0))
-                    for cand_tree, cand_like, _cand_key, branch_kind in chosen:
-                        if branch_kind == "ref":
-                            ref_count += 1
-                            child_alt_steps = parent_alt_steps
-                        else:
-                            alt_count += 1
-                            child_alt_steps = parent_alt_steps + 1
-                        child = ReconciledTree(
-                            parent=None,
-                            tree=cand_tree,
-                            index=maf_index,
-                            like=cand_like,
-                            alt_steps=child_alt_steps,
-                        )
-                        if deduplicate_active:
-                            cand_key = tree_state_key(cand_tree)
-                            existing = seen_states.get(cand_key)
-                            if existing is not None:
-                                dedup_merged += 1
-                                if (cand_like, -child_alt_steps) > (
-                                    existing.like,
-                                    -int(getattr(existing, "alt_steps", 0)),
-                                ):
-                                    seen_states[cand_key] = child
+                        seen_states = {}
+                        for parent, rec_tree_ref, ref_key, rec_tree_alt, alt_key in pairs:
+                            ref_like = self._cache_get(ref_key)
+                            if deduplicate_active and alt_key == ref_key:
+                                alt_like = ref_like
+                                candidates = [(rec_tree_ref, ref_like, ref_key, "ref")]
                             else:
-                                seen_states[cand_key] = child
-                        else:
-                            next_frontier.append(child)
+                                alt_like = self._cache_get(alt_key)
+                                candidates = self._select_pair_branches(
+                                    rec_tree_ref, ref_like, ref_key, rec_tree_alt, alt_like, alt_key
+                                )
 
-                if deduplicate_active and not budget_exhausted:
-                    next_frontier = list(seen_states.values())
+                            parent_alt_steps = int(getattr(parent, "alt_steps", 0))
+                            for cand_tree, cand_like, cand_key, branch_kind in candidates:
+                                if branch_kind == "ref":
+                                    ref_count += 1
+                                    child_alt_steps = parent_alt_steps
+                                else:
+                                    alt_count += 1
+                                    child_alt_steps = parent_alt_steps + 1
+                                child = ReconciledTree(
+                                    parent=None,
+                                    tree=cand_tree,
+                                    index=maf_index,
+                                    like=cand_like,
+                                    alt_steps=child_alt_steps,
+                                )
+                                if deduplicate_active:
+                                    existing = seen_states.get(cand_key)
+                                    if existing is not None:
+                                        dedup_merged += 1
+                                        if (cand_like, -child_alt_steps) > (
+                                            existing.like,
+                                            -int(getattr(existing, "alt_steps", 0)),
+                                        ):
+                                            seen_states[cand_key] = child
+                                    else:
+                                        seen_states[cand_key] = child
+                                else:
+                                    next_frontier.append(child)
+
+                        if deduplicate_active:
+                            next_frontier = list(seen_states.values())
+
+                        if unexpanded:
+                            next_frontier.extend(unexpanded)
+                            budget_exhausted = True
+                            frontier = next_frontier
+                            break
+
+                    else:
+                        seen_states = {}
+                        for position, parent in enumerate(frontier):
+                            maf_index = parent.index + 1
+
+                            if maf_index == len(maf):
+                                nodes_visited += 1
+                                if len(parent.tree) != len(ref):
+                                    logging.warning("Trees of unequal size found!!")
+                                parent.source = 'Reconciled'
+                                sampled_trees.append(parent)
+                                logging.debug("Reached tip node in search tree. Output tree #: %s", str(len(sampled_trees)))
+                                continue
+
+                            if self.max_search_nodes and nodes_visited >= self.max_search_nodes:
+                                next_frontier.extend(frontier[position:])
+                                budget_exhausted = True
+                                break
+
+                            nodes_visited += 1
+                            if nodes_visited % 10 == 0:
+                                logging.info("Processing next search node : %s", str(nodes_visited))
+
+                            rec_tree_ref, ref_like, rec_tree_alt, alt_like = self._score_candidates(
+                                parent, maf[maf_index], ref, alt, seq_dict, start_pos, end_pos, left_dists, right_dists
+                            )
+
+                            logging.debug("Updating search tree")
+
+                            chosen = self._select_pair_branches(
+                                rec_tree_ref, ref_like, None, rec_tree_alt, alt_like, None
+                            )
+
+                            parent_alt_steps = int(getattr(parent, "alt_steps", 0))
+                            for cand_tree, cand_like, _cand_key, branch_kind in chosen:
+                                if branch_kind == "ref":
+                                    ref_count += 1
+                                    child_alt_steps = parent_alt_steps
+                                else:
+                                    alt_count += 1
+                                    child_alt_steps = parent_alt_steps + 1
+                                child = ReconciledTree(
+                                    parent=None,
+                                    tree=cand_tree,
+                                    index=maf_index,
+                                    like=cand_like,
+                                    alt_steps=child_alt_steps,
+                                )
+                                if deduplicate_active:
+                                    cand_key = _tree_state_digest(cand_tree)
+                                    existing = seen_states.get(cand_key)
+                                    if existing is not None:
+                                        dedup_merged += 1
+                                        if (cand_like, -child_alt_steps) > (
+                                            existing.like,
+                                            -int(getattr(existing, "alt_steps", 0)),
+                                        ):
+                                            seen_states[cand_key] = child
+                                    else:
+                                        seen_states[cand_key] = child
+                                else:
+                                    next_frontier.append(child)
+
+                        if deduplicate_active and not budget_exhausted:
+                            next_frontier = list(seen_states.values())
+
+                        if budget_exhausted:
+                            if deduplicate_active:
+                                next_frontier = list(seen_states.values()) + next_frontier
+                            frontier = next_frontier
+                            break
+
+                    if self.beam_width and len(next_frontier) > self.beam_width:
+                        if self.beam_mode == "pareto":
+                            next_frontier = select_pareto_beam(next_frontier, self.beam_width)
+                        else:
+                            next_frontier.sort(key=lambda nd: nd.like, reverse=True)
+                            next_frontier = next_frontier[:self.beam_width]
+                        truncated_levels += 1
+
+                    prev_frontier_len = len(frontier)
+                    frontier = next_frontier
+                    if prev_frontier_len >= 16:
+                        gc.collect()
 
                 if budget_exhausted:
-                    if deduplicate_active:
-                        next_frontier = list(seen_states.values()) + next_frontier
-                    frontier = next_frontier
-                    break
-
-            if self.beam_width and len(next_frontier) > self.beam_width:
-                if self.beam_mode == "pareto":
-                    next_frontier = select_pareto_beam(next_frontier, self.beam_width)
-                else:
-                    next_frontier.sort(key=lambda nd: nd.like, reverse=True)
-                    next_frontier = next_frontier[:self.beam_width]
-                truncated_levels += 1
-
-            prev_frontier_len = len(frontier)
-            frontier = next_frontier
-            if prev_frontier_len >= 16:
-                gc.collect()
-
-        if budget_exhausted:
-            max_index = max(nd.index for nd in frontier)
-            deepest = [nd for nd in frontier if nd.index == max_index]
-            best_partial = max(deepest, key=lambda nd: nd.like)
-            logging.warning(
-                "Reconciler hit its search budget of %s nodes after regrafting %s of %s MAF subtrees. "
-                "Completing the best partial tree greedily. Raise max_search_nodes or lower "
-                "lower_bound_ratio if this happens routinely.",
-                str(self.max_search_nodes), str(max_index), str(len(maf) - 1))
-            completed, greedy_alt, greedy_ref = self._complete_greedily(
-                best_partial, maf, ref, alt, seq_dict, start_pos, end_pos, left_dists, right_dists
-            )
-            alt_count += greedy_alt
-            ref_count += greedy_ref
-            nodes_visited += greedy_alt + greedy_ref
-            sampled_trees.append(completed)
+                    max_index = max(nd.index for nd in frontier)
+                    deepest = [nd for nd in frontier if nd.index == max_index]
+                    best_partial = max(deepest, key=lambda nd: nd.like)
+                    logging.warning(
+                        "Reconciler hit its search budget of %s nodes after regrafting %s of %s MAF subtrees. "
+                        "Completing the best partial tree greedily. Raise max_search_nodes or lower "
+                        "lower_bound_ratio if this happens routinely.",
+                        str(self.max_search_nodes), str(max_index), str(len(maf) - 1))
+                    completed, greedy_alt, greedy_ref = self._complete_greedily(
+                        best_partial, maf, ref, alt, seq_dict, start_pos, end_pos, left_dists, right_dists
+                    )
+                    alt_count += greedy_alt
+                    ref_count += greedy_ref
+                    nodes_visited += greedy_alt + greedy_ref
+                    sampled_trees.append(completed)
+        finally:
+            self._active_temp_dir = None
+            self._active_subset_seq_key = None
+            self._active_subset_seq_file = None
+            self._sequence_file_cache = {}
+            self._guide_ref = None
+            self._ref_leaf_sets = None
+            self._guide_alt = None
+            self._alt_leaf_sets = None
+            self._active_site_slice = None
+            self._untrimmed_seq_length = None
 
         if truncated_levels:
             logging.warning(
@@ -589,12 +708,24 @@ class Reconciler(object):
                     branch_scale=self._active_branch_scale,
                 )
             else:
-                alt_tree_file = os.path.join(self.temp_dir, 'temp_alt.tre')
+                run_temp_dir = self._active_temp_dir or self.temp_dir
+                os.makedirs(run_temp_dir, exist_ok=True)
+                alt_tree_file = os.path.join(run_temp_dir, 'temp_alt.tre')
                 rec_tree_alt.write(path=alt_tree_file, schema='newick', suppress_annotations=True, suppress_rooting=True)
-                ref_tree_file = os.path.join(self.temp_dir, 'temp_ref.tre')
+                ref_tree_file = os.path.join(run_temp_dir, 'temp_ref.tre')
                 rec_tree_ref.write(path=ref_tree_file, schema='newick', suppress_annotations=True, suppress_rooting=True)
                 alt_site_likes = self.raxml.get_site_likelihoods(alt_tree_file, temp_seq_file)
                 ref_site_likes = self.raxml.get_site_likelihoods(ref_tree_file, temp_seq_file)
+
+            if (
+                self._active_site_slice is not None
+                and self._untrimmed_seq_length is not None
+                and len(alt_site_likes) == self._untrimmed_seq_length
+                and len(alt_site_likes) != (self._active_site_slice[1] - self._active_site_slice[0])
+            ):
+                s0, s1 = self._active_site_slice
+                alt_site_likes = alt_site_likes[s0:s1]
+                ref_site_likes = ref_site_likes[s0:s1]
 
             alt_local_like = float(np.sum(alt_site_likes[start_pos:end_pos]))
             ref_local_like = float(np.sum(ref_site_likes[start_pos:end_pos]))
@@ -770,14 +901,15 @@ def _postorder_leaf_sets(tree):
     return leaf_sets
 
 
-def find_attachment_edge(rec_tree, guide_tree, subtree):
+def find_attachment_edge(rec_tree, guide_tree, subtree, guide_leaf_sets=None):
     """
         Find edge in (reconciled) rec_tree where subtree attaches.
         Equivalent to the subtree's position in guide_tree.
     """
 
     subtree_taxa = {lf.taxon.label for lf in subtree.leaf_node_iter()}
-    guide_leaf_sets = _postorder_leaf_sets(guide_tree)
+    if guide_leaf_sets is None:
+        guide_leaf_sets = _postorder_leaf_sets(guide_tree)
     rec_leaf_sets = _postorder_leaf_sets(rec_tree)
     rectree_taxa = rec_leaf_sets[rec_tree.seed_node]
 

@@ -45,8 +45,8 @@ def _canonicalize_for_maf(tree):
 
 def _harmonize_working_trees(ref_in, alt_in):
     """Clone and canonicalize working trees into a shared taxon namespace without mutating inputs."""
-    ref = ref_in.clone(depth=2)
-    alt = alt_in.clone(depth=2)
+    ref = TreeOps.clone_tree(ref_in)
+    alt = TreeOps.clone_tree(alt_in)
     if ref.taxon_namespace is not alt.taxon_namespace:
         shared_ns = dendropy.TaxonNamespace(ref.taxon_namespace.labels())
         ref.migrate_taxon_namespace(shared_ns)
@@ -57,7 +57,7 @@ def _harmonize_working_trees(ref_in, alt_in):
 
 
 def _extract_subtree_fast(tree, root_node):
-    """Extract subtree rooted at root_node with exact TreeOps.extract_subtree stem lengths."""
+    """Iteratively extract subtree rooted at root_node with exact TreeOps.extract_subtree stem lengths."""
     sub = dendropy.Tree(taxon_namespace=tree.taxon_namespace)
     sub.is_rooted = tree.is_rooted
     stem = None
@@ -68,7 +68,9 @@ def _extract_subtree_fast(tree, root_node):
             stem = el if stem is None else stem + el
         curr = curr.parent_node
 
-    def _copy(src, dst, is_root=False):
+    stack = [(root_node, sub.seed_node, True)]
+    while stack:
+        src, dst, is_root = stack.pop()
         dst.taxon = src.taxon
         dst.label = src.label
         if dst.edge is not None:
@@ -77,11 +79,11 @@ def _extract_subtree_fast(tree, root_node):
                 if is_root
                 else (src.edge.length if src.edge is not None else None)
             )
-        for ch in src.child_node_iter():
-            new_ch = dst.new_child()
-            _copy(ch, new_ch)
+        children = src.child_nodes()
+        if children:
+            pairs = [(ch, dst.new_child(), False) for ch in children]
+            stack.extend(reversed(pairs))
 
-    _copy(root_node, sub.seed_node, is_root=True)
     return sub
 
 
@@ -157,8 +159,8 @@ def _get_maf_4cut_fallback(ref, alt, plot=False):
                 edge_cut_list = [discordant_edge]
             if len(edge_cut_list) == 0:
                 discordant_edge.concordant = True
-                ref_bipartition_dict = ref.split_bitmask_edge_map
-                discordant = _update_concordance(alt, ref_bipartition_dict)
+                discordant_edge.head_node.concordant = True
+                discordant = any(not e.concordant for e in alt.postorder_edge_iter())
                 counter += 1
                 continue
 
@@ -167,8 +169,10 @@ def _get_maf_4cut_fallback(ref, alt, plot=False):
 
         if len(edge_cut_list) < 2:
             counter += 1
-            alt_cut = alt.clone(depth=2)
-            ref_cut = ref.clone(depth=2)
+            alt_cut = TreeOps.clone_tree(alt)
+            ref_cut = TreeOps.clone_tree(ref)
+            alt_cut.encode_bipartitions()
+            ref_cut.encode_bipartitions()
             alt_cut_bipartition_dict = alt_cut.split_bitmask_edge_map
             ref_cut_bipartition_dict = ref_cut.split_bitmask_edge_map
             edge = edge_cut_list[0]
@@ -178,7 +182,8 @@ def _get_maf_4cut_fallback(ref, alt, plot=False):
 
             if alt_cut_edge is None or ref_cut_edge is None:
                 discordant_edge.concordant = True
-                discordant = _update_concordance(alt, ref_bipartition_dict)
+                discordant_edge.head_node.concordant = True
+                discordant = any(not e.concordant for e in alt.postorder_edge_iter())
                 continue
 
             child_nd = alt_cut_edge.head_node
@@ -199,14 +204,16 @@ def _get_maf_4cut_fallback(ref, alt, plot=False):
         ref_edge_A = ref_bipartition_dict.get(edge_A.leafset_bitmask, None)
         if ref_edge_A is None:
             discordant_edge.concordant = True
-            discordant = _update_concordance(alt, ref_bipartition_dict)
+            discordant_edge.head_node.concordant = True
+            discordant = any(not e.concordant for e in alt.postorder_edge_iter())
             counter += 1
             continue
         parent_edge_A = ref_edge_A.tail_node
         child_edges = parent_edge_A.child_edges()
         if len(child_edges) < 2:
             discordant_edge.concordant = True
-            discordant = _update_concordance(alt, ref_bipartition_dict)
+            discordant_edge.head_node.concordant = True
+            discordant = any(not e.concordant for e in alt.postorder_edge_iter())
             counter += 1
             continue
         if child_edges[0] is ref_edge_A:
@@ -241,8 +248,10 @@ def _get_maf_4cut_fallback(ref, alt, plot=False):
                 continue
             seen_bitmasks.add(bitmask)
 
-            alt_cut = alt.clone(depth=2)
-            ref_cut = ref.clone(depth=2)
+            alt_cut = TreeOps.clone_tree(alt)
+            ref_cut = TreeOps.clone_tree(ref)
+            alt_cut.encode_bipartitions()
+            ref_cut.encode_bipartitions()
 
             alt_cut_bipartition_dict = alt_cut.split_bitmask_edge_map
             ref_cut_bipartition_dict = ref_cut.split_bitmask_edge_map
@@ -271,8 +280,8 @@ def _get_maf_4cut_fallback(ref, alt, plot=False):
 
         if not cut_scores:
             discordant_edge.concordant = True
-            ref_bipartition_dict = ref.split_bitmask_edge_map
-            discordant = _update_concordance(alt, ref_bipartition_dict)
+            discordant_edge.head_node.concordant = True
+            discordant = any(not e.concordant for e in alt.postorder_edge_iter())
             counter += 1
             continue
 
@@ -604,9 +613,9 @@ def get_maf_3approx(ref_in,alt_in,deep_root=True,plot=False):
            forest (dendropy.TreeList): the MAF as a list of trees
     """
     
-    # Deep copy original trees so we don't lose them
-    ref = ref_in.clone(depth=2)
-    alt = alt_in.clone(depth=2)
+    # Deep copy original trees iteratively so we don't mutate inputs or hit recursion limits
+    ref = TreeOps.clone_tree(ref_in)
+    alt = TreeOps.clone_tree(alt_in)
     
     # Deep root trees by adding dummy node as outgroup
     if deep_root:
