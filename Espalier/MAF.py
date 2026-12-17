@@ -43,93 +43,130 @@ def _canonicalize_for_maf(tree):
     return tree
 
 
-def get_maf_4cut(ref_in,alt_in,plot=False):
+def _harmonize_working_trees(ref_in, alt_in):
+    """Clone and canonicalize working trees into a shared taxon namespace without mutating inputs."""
+    ref = ref_in.clone(depth=2)
+    alt = alt_in.clone(depth=2)
+    if ref.taxon_namespace is not alt.taxon_namespace:
+        shared_ns = dendropy.TaxonNamespace(ref.taxon_namespace.labels())
+        ref.migrate_taxon_namespace(shared_ns)
+        alt.migrate_taxon_namespace(shared_ns)
+    ref = _canonicalize_for_maf(ref)
+    alt = _canonicalize_for_maf(alt)
+    return ref, alt
 
-    """
-    
-        Computes a MAF between two trees using the 4-cut algorithm. 
-        A discordant edge is identified at each iteration and
-        four possible edges surrounding that edge are cut.
-        If a given edge in ALT is discordant with children A,C
-        we find the sibling of A in REF and call this B,
-        and then find the sibling of C in REF and call this D.
-        B or D may not exist in ALT
-        The edge (A,B,C or D) that minimizes discordance in the pruned trees is then cut.
-        IMPORTANT: Subtrees in forest will be cut from ALT such that branch lengths in the MAF will reflect those in ALT
-    
-        Parameters:     
-           ref_in (dendropy.Tree): input ref tree (T1)
-           alt_in (dendropy.Tree): input alt tree (T2) 
-           
-        Optional keyword arguments:
-            plot (boolean): plots subtrees in MAF if True
-           
-        Returns:     
-           forest (dendropy.TreeList): the MAF as a list of trees
-    """
-    
-    # Deep copy and canonicalize working trees so MAF is invariant to sibling order
-    # and never mutates caller-owned inputs.
-    ref = _canonicalize_for_maf(ref_in.clone(depth=2))
-    alt = _canonicalize_for_maf(alt_in.clone(depth=2))
-    
-    # Deep root trees by adding dummy node as outgroup
-    #if deep_root:
-        #ref,alt = deep_root_pair(ref,alt)
-    
-    # Encode bipartitions of leaf taxa set in each tree
-    ref.encode_bipartitions()    
-    alt.encode_bipartitions()
-    
-    # Create dict mapping edge/split bitmasks (integers) to their corresponding edge 
-    ref_bipartition_dict = ref.split_bitmask_edge_map 
-    #for key, value in ref_bipartition_dict.items(): print(key, value)
-    
-    # Check for discordance between trees
-    discordant = _update_concordance(alt,ref_bipartition_dict)
 
-    # Run MAF algorithm
-    forest = dendropy.TreeList() # forest to hold subtrees in MAF
+def _extract_subtree_fast(tree, root_node):
+    """Extract subtree rooted at root_node with exact TreeOps.extract_subtree stem lengths."""
+    sub = dendropy.Tree(taxon_namespace=tree.taxon_namespace)
+    sub.is_rooted = tree.is_rooted
+    stem = None
+    curr = root_node
+    while curr is not None:
+        el = curr.edge.length if curr.edge is not None else None
+        if el is not None:
+            stem = el if stem is None else stem + el
+        curr = curr.parent_node
+
+    def _copy(src, dst, is_root=False):
+        dst.taxon = src.taxon
+        dst.label = src.label
+        if dst.edge is not None:
+            dst.edge.length = (
+                stem
+                if is_root
+                else (src.edge.length if src.edge is not None else None)
+            )
+        for ch in src.child_node_iter():
+            new_ch = dst.new_child()
+            _copy(ch, new_ch)
+
+    _copy(root_node, sub.seed_node, is_root=True)
+    return sub
+
+
+def _prune_and_update_masks(tree, child_nd, keep_mask, mask_edge):
+    """Prune child_nd in-place from a rooted tree without unifurcations and update bitmasks.
+
+    Returns (removed_masks, added_masks, changed_edges).
+    """
+    removed_masks = []
+    added_masks = []
+    changed_edges = []
+
+    parent = child_nd.parent_node
+    parent_will_suppress = parent is not None and parent.num_child_nodes() == 2
+
+    for nd in child_nd.preorder_iter():
+        m = nd.edge._maf_mask
+        mask_edge.pop(m, None)
+        removed_masks.append(m)
+
+    ancestors = []
+    curr = parent
+    while curr is not None:
+        ancestors.append(curr)
+        curr = curr.parent_node
+
+    tree.prune_subtree(child_nd, update_bipartitions=False, suppress_unifurcations=True)
+
+    start_idx = 0
+    if parent_will_suppress and ancestors:
+        p_edge = ancestors[0].edge
+        old_m = p_edge._maf_mask
+        mask_edge.pop(old_m, None)
+        removed_masks.append(old_m)
+        start_idx = 1
+
+    for anc in ancestors[start_idx:]:
+        edge = anc.edge
+        old_m = edge._maf_mask
+        new_m = old_m & keep_mask
+        mask_edge.pop(old_m, None)
+        removed_masks.append(old_m)
+        edge._maf_mask = new_m
+        mask_edge[new_m] = edge
+        added_masks.append(new_m)
+        changed_edges.append(edge)
+
+    return removed_masks, added_masks, changed_edges
+
+
+def _get_maf_4cut_fallback(ref, alt, plot=False):
+    """Fallback DendroPy-cloning 4-cut evaluator for unrooted or mismatched-leafset trees."""
+    ref_bipartition_dict = ref.split_bitmask_edge_map
+    discordant = _update_concordance(alt, ref_bipartition_dict)
+
+    forest = dendropy.TreeList()
     counter = 0
-    max_iterations = 10000  # Safety limit for very large trees
+    max_iterations = 10000
     while discordant and counter < max_iterations:
-
-        # Find first discordant edge
         discordant_edge = None
         for edge in alt.postorder_edge_iter():
             if not edge.concordant:
                 discordant_edge = edge
                 break
-
-        # If no discordant edge found, we're done
         if discordant_edge is None:
             break
 
-        parent = discordant_edge.head_node #first discordant sibling pair (edge) in t1
+        parent = discordant_edge.head_node
         edge_cut_list = parent.child_edges()
 
-        # Handle case where parent has no children (leaf node or unifurcation)
         if len(edge_cut_list) < 2:
-            # Use the discordant edge itself as the cut point
             if discordant_edge.tail_node is not None and discordant_edge not in edge_cut_list:
                 edge_cut_list = [discordant_edge]
             if len(edge_cut_list) == 0:
-                # Can't find valid cut - mark as concordant and continue
                 discordant_edge.concordant = True
                 ref_bipartition_dict = ref.split_bitmask_edge_map
                 discordant = _update_concordance(alt, ref_bipartition_dict)
                 counter += 1
                 continue
 
-        # Update edge bipartition dicts
         ref_bipartition_dict = ref.split_bitmask_edge_map
         alt_bipartition_dict = alt.split_bitmask_edge_map
 
-        # Get sibling of A and C in ALT
         if len(edge_cut_list) < 2:
-            # Single edge - skip sibling finding, just cut this edge
             counter += 1
-            # Extract and prune the single edge
             alt_cut = alt.clone(depth=2)
             ref_cut = ref.clone(depth=2)
             alt_cut_bipartition_dict = alt_cut.split_bitmask_edge_map
@@ -159,10 +196,8 @@ def get_maf_4cut(ref_in,alt_in,plot=False):
         edge_A = edge_cut_list[0]
         edge_C = edge_cut_list[1]
 
-        # Get sibling edge B
-        ref_edge_A = ref_bipartition_dict.get(edge_A.leafset_bitmask,None)
+        ref_edge_A = ref_bipartition_dict.get(edge_A.leafset_bitmask, None)
         if ref_edge_A is None:
-            # Edge A not found in ref - skip this iteration
             discordant_edge.concordant = True
             discordant = _update_concordance(alt, ref_bipartition_dict)
             counter += 1
@@ -170,7 +205,6 @@ def get_maf_4cut(ref_in,alt_in,plot=False):
         parent_edge_A = ref_edge_A.tail_node
         child_edges = parent_edge_A.child_edges()
         if len(child_edges) < 2:
-            # Not enough children - skip
             discordant_edge.concordant = True
             discordant = _update_concordance(alt, ref_bipartition_dict)
             counter += 1
@@ -179,12 +213,11 @@ def get_maf_4cut(ref_in,alt_in,plot=False):
             sibling_edge = child_edges[1]
         else:
             sibling_edge = child_edges[0]
-        alt_edge_B = alt_bipartition_dict.get(sibling_edge.leafset_bitmask,None)
+        alt_edge_B = alt_bipartition_dict.get(sibling_edge.leafset_bitmask, None)
         if _is_subtree_concordant(alt_edge_B):
             edge_cut_list.append(alt_edge_B)
 
-        # Get sibling edge D
-        ref_edge_C = ref_bipartition_dict.get(edge_C.leafset_bitmask,None)
+        ref_edge_C = ref_bipartition_dict.get(edge_C.leafset_bitmask, None)
         if ref_edge_C is not None and ref_edge_C.tail_node is not None:
             parent_edge_C = ref_edge_C.tail_node
             child_edges = parent_edge_C.child_edges()
@@ -193,17 +226,14 @@ def get_maf_4cut(ref_in,alt_in,plot=False):
                     sibling_edge = child_edges[1]
                 else:
                     sibling_edge = child_edges[0]
-                alt_edge_D = alt_bipartition_dict.get(sibling_edge.leafset_bitmask,None)
+                alt_edge_D = alt_bipartition_dict.get(sibling_edge.leafset_bitmask, None)
                 if _is_subtree_concordant(alt_edge_D):
                     edge_cut_list.append(alt_edge_D)
-        
-        # Cut each unique edge in edge_cut_list and determine which minimizes discordance,
-        # breaking ties in favor of the smaller cut clade (then lexicographically) so
-        # large backbone clades are not shattered on tied 4-cut choices.
-        cut_scores = []  # (discordant_edge_count, cut_leaf_count, sorted_leaf_labels)
+
+        cut_scores = []
         alt_cut_trees = []
         ref_cut_trees = []
-        components = [] # list to hold cut subtrees
+        components = []
         seen_bitmasks = set()
         for edge in edge_cut_list:
             bitmask = edge.leafset_bitmask
@@ -211,35 +241,30 @@ def get_maf_4cut(ref_in,alt_in,plot=False):
                 continue
             seen_bitmasks.add(bitmask)
 
-            alt_cut = alt.clone(depth=2) #Deep copy tree
-            ref_cut = ref.clone(depth=2) #Deep copy tree
-            
+            alt_cut = alt.clone(depth=2)
+            ref_cut = ref.clone(depth=2)
+
             alt_cut_bipartition_dict = alt_cut.split_bitmask_edge_map
             ref_cut_bipartition_dict = ref_cut.split_bitmask_edge_map
-            alt_cut_edge = alt_cut_bipartition_dict.get(bitmask,None)
-            ref_cut_edge = ref_cut_bipartition_dict.get(bitmask,None)
+            alt_cut_edge = alt_cut_bipartition_dict.get(bitmask, None)
+            ref_cut_edge = ref_cut_bipartition_dict.get(bitmask, None)
             if alt_cut_edge is None or ref_cut_edge is None:
                 continue
 
-            # Extract subtree from alt and place in subtree components
             child_nd = alt_cut_edge.head_node
-            component = TreeOps.extract_subtree(alt_cut,child_nd)
+            component = TreeOps.extract_subtree(alt_cut, child_nd)
             comp_labels = tuple(
                 sorted(str(lf.taxon.label) for lf in component.leaf_node_iter() if lf.taxon is not None)
             )
             components.append(component)
-        
-            # Prune subtree from alt_cut
+
             alt_cut.prune_subtree(child_nd, update_bipartitions=True, suppress_unifurcations=True)
-        
-            # Find and prune corresponding edge in ref_cut tree
             ref_cut_child = ref_cut_edge.head_node
             ref_cut.prune_subtree(ref_cut_child, update_bipartitions=True, suppress_unifurcations=True)
-            
-            # Update concordance
+
             ref_cut_bipartition_dict = ref_cut.split_bitmask_edge_map
-            discordant = _update_concordance(alt_cut,ref_cut_bipartition_dict)
-            d_val = _count_discordant_edges(alt_cut,ref_cut_bipartition_dict)
+            discordant = _update_concordance(alt_cut, ref_cut_bipartition_dict)
+            d_val = _count_discordant_edges(alt_cut, ref_cut_bipartition_dict)
             cut_scores.append((d_val, len(comp_labels), comp_labels))
             alt_cut_trees.append(alt_cut)
             ref_cut_trees.append(ref_cut)
@@ -251,13 +276,12 @@ def get_maf_4cut(ref_in,alt_in,plot=False):
             counter += 1
             continue
 
-        # Decide which cut minimizes (D, cut_clade_size, labels) and add cut subtree to forest
         cut = min(range(len(cut_scores)), key=lambda idx: cut_scores[idx])
-        alt = alt_cut_trees[cut] # Set alt for next iter
-        ref = ref_cut_trees[cut] # Set ref for next iter
+        alt = alt_cut_trees[cut]
+        ref = ref_cut_trees[cut]
         cut_tree = components[cut]
-        forest.append(components[cut])
-        
+        forest.append(cut_tree)
+
         counter += 1
         if plot:
             print("-" * 20)
@@ -275,16 +299,286 @@ def get_maf_4cut(ref_in,alt_in,plot=False):
                 print('---' + cut_tree.nodes()[0].taxon.label)
             print()
             print("-" * 20)
+
+        ref_bipartition_dict = ref.split_bitmask_edge_map
+        discordant = _update_concordance(alt, ref_bipartition_dict)
+
+    forest.append(alt)
+    return forest
+
+
+def get_maf_4cut(ref_in, alt_in, plot=False):
+
+    """
+    
+        Computes a MAF between two trees using the 4-cut algorithm. 
+        A discordant edge is identified at each iteration and
+        four possible edges surrounding that edge are cut.
+        If a given edge in ALT is discordant with children A,C
+        we find the sibling of A in REF and call this B,
+        and then find the sibling of C in REF and call this D.
+        B or D may not exist in ALT
+        The edge (A,B,C or D) that minimizes discordance in the pruned trees is then cut.
+        IMPORTANT: Subtrees in forest will be cut from ALT such that branch lengths in the MAF will reflect those in ALT
+    
+        Parameters:     
+           ref_in (dendropy.Tree): input ref tree (T1)
+           alt_in (dendropy.Tree): input alt tree (T2) 
            
-        # Make sure discordant is updated 
-        ref_bipartition_dict = ref.split_bitmask_edge_map 
-        discordant = _update_concordance(alt,ref_bipartition_dict)
+        Optional keyword arguments:
+            plot (boolean): plots subtrees in MAF if True
+           
+        Returns:     
+           forest (dendropy.TreeList): the MAF as a list of trees
+    """
     
-    # Remove dummy node at deep root
-    #if deep_root:
-        #alt = remove_deep_root(alt)
-    
-    forest.append(alt) # append what's left of alt (should at least be a rooted tree with two edges)
+    # Deep copy, harmonize taxon namespaces, and canonicalize working trees so MAF is
+    # invariant to sibling order and never mutates caller-owned inputs.
+    ref, alt = _harmonize_working_trees(ref_in, alt_in)
+
+    # Encode bipartitions once on each working tree (suppressing any unifurcations).
+    ref.encode_bipartitions()
+    alt.encode_bipartitions()
+
+    ref_mask_edge = {}
+    ref_edge_count = 0
+    for edge in ref.postorder_edge_iter():
+        m = edge.leafset_bitmask
+        edge._maf_mask = m
+        ref_mask_edge[m] = edge
+        ref_edge_count += 1
+
+    alt_mask_edge = {}
+    alt_edge_count = 0
+    for edge in alt.postorder_edge_iter():
+        m = edge.leafset_bitmask
+        edge._maf_mask = m
+        alt_mask_edge[m] = edge
+        alt_edge_count += 1
+
+    all_mask = alt.seed_node.edge._maf_mask
+    use_fast = (
+        bool(ref.is_rooted)
+        and bool(alt.is_rooted)
+        and ref.seed_node.edge._maf_mask == all_mask
+        and len(ref_mask_edge) == ref_edge_count
+        and len(alt_mask_edge) == alt_edge_count
+    )
+    if not use_fast:
+        for edge in alt.postorder_edge_iter():
+            if hasattr(edge, "_maf_mask"):
+                delattr(edge, "_maf_mask")
+        for edge in ref.postorder_edge_iter():
+            if hasattr(edge, "_maf_mask"):
+                delattr(edge, "_maf_mask")
+        return _get_maf_4cut_fallback(ref, alt, plot=plot)
+
+    # Initial edge concordance on ALT against REF bitmasks.
+    discordant_count = 0
+    for edge in alt.postorder_edge_iter():
+        c = edge._maf_mask in ref_mask_edge
+        edge.concordant = c
+        edge.head_node.concordant = c
+        if not c:
+            discordant_count += 1
+
+    def _apply_cut(best_bitmask, forest_out):
+        nonlocal all_mask, discordant_count
+        alt_cut_edge = alt_mask_edge[best_bitmask]
+        ref_cut_edge = ref_mask_edge[best_bitmask]
+        child_nd = alt_cut_edge.head_node
+        cut_tree = _extract_subtree_fast(alt, child_nd)
+        forest_out.append(cut_tree)
+
+        for nd in child_nd.preorder_iter():
+            if not nd.edge.concordant:
+                discordant_count -= 1
+        alt_parent = child_nd.parent_node
+        if alt_parent is not None and alt_parent.num_child_nodes() == 2:
+            if not alt_parent.edge.concordant:
+                discordant_count -= 1
+
+        keep_mask = all_mask ^ best_bitmask
+        all_mask = keep_mask
+
+        _alt_rem, _alt_add, changed_alt_edges = _prune_and_update_masks(
+            alt, child_nd, keep_mask, alt_mask_edge
+        )
+        ref_rem, ref_add, _ref_chg = _prune_and_update_masks(
+            ref, ref_cut_edge.head_node, keep_mask, ref_mask_edge
+        )
+
+        to_check = set(changed_alt_edges)
+        for m in ref_rem:
+            e = alt_mask_edge.get(m)
+            if e is not None:
+                to_check.add(e)
+        for m in ref_add:
+            e = alt_mask_edge.get(m)
+            if e is not None:
+                to_check.add(e)
+
+        for e in to_check:
+            old_c = e.concordant
+            new_c = e._maf_mask in ref_mask_edge
+            if old_c != new_c:
+                e.concordant = new_c
+                e.head_node.concordant = new_c
+                discordant_count += -1 if new_c else 1
+
+        return cut_tree
+
+    # Run MAF algorithm using fast integer-bitmask candidate evaluation so full tree
+    # pruning/extraction happens only once per iteration for the winning cut.
+    forest = dendropy.TreeList()
+    counter = 0
+    max_iterations = 10000
+    while discordant_count > 0 and counter < max_iterations:
+        # Find first discordant edge in postorder
+        discordant_edge = None
+        for edge in alt.postorder_edge_iter():
+            if not edge.concordant:
+                discordant_edge = edge
+                break
+
+        if discordant_edge is None:
+            break
+
+        parent = discordant_edge.head_node
+        edge_cut_list = parent.child_edges()
+
+        # Handle degenerate case where parent has fewer than 2 children
+        if len(edge_cut_list) < 2:
+            if discordant_edge.tail_node is not None and discordant_edge not in edge_cut_list:
+                edge_cut_list = [discordant_edge]
+            if len(edge_cut_list) == 0:
+                discordant_edge.concordant = True
+                discordant_edge.head_node.concordant = True
+                discordant_count -= 1
+                counter += 1
+                continue
+
+        if len(edge_cut_list) < 2:
+            counter += 1
+            edge = edge_cut_list[0]
+            bitmask = edge._maf_mask
+            if bitmask not in alt_mask_edge or bitmask not in ref_mask_edge:
+                discordant_edge.concordant = True
+                discordant_edge.head_node.concordant = True
+                discordant_count -= 1
+                continue
+            _apply_cut(bitmask, forest)
+            continue
+
+        edge_A = edge_cut_list[0]
+        edge_C = edge_cut_list[1]
+
+        # Get sibling edge B in REF and verify full subtree concordance in ALT
+        ref_edge_A = ref_mask_edge.get(edge_A._maf_mask, None)
+        if ref_edge_A is None:
+            discordant_edge.concordant = True
+            discordant_edge.head_node.concordant = True
+            discordant_count -= 1
+            counter += 1
+            continue
+        parent_edge_A = ref_edge_A.tail_node
+        child_edges = parent_edge_A.child_edges()
+        if len(child_edges) < 2:
+            discordant_edge.concordant = True
+            discordant_edge.head_node.concordant = True
+            discordant_count -= 1
+            counter += 1
+            continue
+        if child_edges[0] is ref_edge_A:
+            sibling_edge = child_edges[1]
+        else:
+            sibling_edge = child_edges[0]
+        alt_edge_B = alt_mask_edge.get(sibling_edge._maf_mask, None)
+        if _is_subtree_concordant(alt_edge_B):
+            edge_cut_list.append(alt_edge_B)
+
+        # Get sibling edge D in REF and verify full subtree concordance in ALT
+        ref_edge_C = ref_mask_edge.get(edge_C._maf_mask, None)
+        if ref_edge_C is not None and ref_edge_C.tail_node is not None:
+            parent_edge_C = ref_edge_C.tail_node
+            child_edges = parent_edge_C.child_edges()
+            if len(child_edges) >= 2:
+                if child_edges[0] is ref_edge_C:
+                    sibling_edge = child_edges[1]
+                else:
+                    sibling_edge = child_edges[0]
+                alt_edge_D = alt_mask_edge.get(sibling_edge._maf_mask, None)
+                if _is_subtree_concordant(alt_edge_D):
+                    edge_cut_list.append(alt_edge_D)
+
+        # Evaluate each unique candidate cut via integer bitmasks, preserving exact
+        # tie-breaking on (discordant_edge_count, cut_leaf_count, sorted_leaf_labels).
+        ref_masks = ref_mask_edge.keys()
+        alt_masks = alt_mask_edge.keys()
+        best_score = None
+        best_bitmask = None
+        seen_bitmasks = set()
+        for edge in edge_cut_list:
+            bitmask = edge._maf_mask
+            if bitmask in seen_bitmasks:
+                continue
+            seen_bitmasks.add(bitmask)
+
+            alt_cut_edge = alt_mask_edge.get(bitmask, None)
+            ref_cut_edge = ref_mask_edge.get(bitmask, None)
+            if alt_cut_edge is None or ref_cut_edge is None:
+                continue
+
+            keep_mask = all_mask ^ bitmask
+            ref_cut_masks = {m & keep_mask for m in ref_masks}
+            ref_cut_masks.discard(0)
+            alt_cut_masks = {m & keep_mask for m in alt_masks}
+            alt_cut_masks.discard(0)
+            d_val = len(alt_cut_masks - ref_cut_masks)
+
+            comp_labels = tuple(
+                sorted(
+                    str(lf.taxon.label)
+                    for lf in alt_cut_edge.head_node.leaf_iter()
+                    if lf.taxon is not None
+                )
+            )
+            score = (d_val, len(comp_labels), comp_labels)
+            if best_score is None or score < best_score:
+                best_score = score
+                best_bitmask = bitmask
+
+        if best_bitmask is None:
+            discordant_edge.concordant = True
+            discordant_edge.head_node.concordant = True
+            discordant_count -= 1
+            counter += 1
+            continue
+
+        cut_tree = _apply_cut(best_bitmask, forest)
+        counter += 1
+        if plot:
+            print("-" * 20)
+            print("MAF iteration: " + str(counter))
+            print("Reference tree:")
+            ref.print_plot()
+            print()
+            print("Alternate tree:")
+            alt.print_plot()
+            print()
+            print("Cut tree:")
+            if len(cut_tree.nodes()) > 1:
+                cut_tree.print_plot()
+            else:
+                print('---' + cut_tree.nodes()[0].taxon.label)
+            print()
+            print("-" * 20)
+
+    for edge in alt.postorder_edge_iter():
+        if hasattr(edge, "_maf_mask"):
+            delattr(edge, "_maf_mask")
+    alt.encode_bipartitions()
+    forest.append(alt)
     return forest
 
 def get_maf_3approx(ref_in,alt_in,deep_root=True,plot=False):
@@ -503,11 +797,12 @@ def get_maf(ref,alt):
     
     return forest
 
-def get_spr_dist(ref,alt):
+def get_spr_dist(ref, alt):
     
     """
     
         Compute subtree prune and regraft (SPR) distance between ref and alt trees using the 4-cut MAF algorithm.
+        Does not mutate caller-owned trees or taxon namespaces.
     
         Parameters:     
            ref (dendropy.Tree): input ref tree (T1)
@@ -517,10 +812,7 @@ def get_spr_dist(ref,alt):
            spr_dist (int): SPR distance
     """
     
-    if ref.taxon_namespace is not alt.taxon_namespace:
-        alt.taxon_namespace = ref.taxon_namespace
-        alt.reconstruct_taxon_namespace()
-    maf = get_maf_4cut(ref,alt)
+    maf = get_maf_4cut(ref, alt)
     spr_dist = len(maf) - 1
     
     return spr_dist

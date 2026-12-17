@@ -51,7 +51,9 @@ def viterbi(tree_trellis, trans_probs, like_array):
         for st in range(tree_states[loc]):
             probs = []
             for prev_st in range(tree_states[loc-1]):
-                probs.append(state_probs[loc-1][prev_st] + np.log(trans_probs[loc][prev_st][st]))
+                tp = float(trans_probs[loc][prev_st][st])
+                log_tp = np.log(tp) if tp > 0.0 else -np.inf
+                probs.append(state_probs[loc-1][prev_st] + log_tp)
             path[loc][st] = np.argmax(probs) 
             state_probs[loc][st] = max(probs) + like_array[loc][st]
     
@@ -80,18 +82,56 @@ def viterbi(tree_trellis, trans_probs, like_array):
     return tree_path, opt
 
 
+def _logsumexp(log_vals):
+    """Return log(sum(exp(log_vals))) stably without overflow or underflow."""
+    arr = np.asarray(log_vals, dtype=float)
+    if arr.size == 0:
+        return -np.inf
+    finite_mask = np.isfinite(arr)
+    if not np.any(finite_mask):
+        return -np.inf
+    max_val = float(np.max(arr[finite_mask]))
+    shifted = np.where(finite_mask, arr - max_val, -np.inf)
+    total = float(np.sum(np.exp(shifted)))
+    if not np.isfinite(total) or total <= 0.0:
+        return -np.inf
+    return max_val + float(np.log(total))
+
+
 def _norm_log_probs(log_probs):
-    
     """
-        Normalizes array of log probabilities.
-        Log probabilities are first recentered by substracting lowest log prob (to prevent underflow)
-        then probs are converted to a linear scale before normalizing.
+        Normalize array of log probabilities using standard log-sum-exp shifting.
+        Shifts by the maximum finite log probability so exponentials stay in [0, 1]
+        and never overflow to inf/inf = NaN. Falls back to uniform if all entries
+        are non-finite or sum to zero.
     """
-    
-    log_probs = log_probs - np.min(log_probs) # recenter so min log prob is at zero
-    probs = np.exp(log_probs) # convert back to linear scale
-    norm_probs = probs / np.sum(probs)
-    return norm_probs
+    arr = np.asarray(log_probs, dtype=float)
+    n = arr.size
+    if n == 0:
+        return arr
+    finite_mask = np.isfinite(arr)
+    if not np.any(finite_mask):
+        return np.full(n, 1.0 / n, dtype=float)
+    max_lp = float(np.max(arr[finite_mask]))
+    shifted = np.where(finite_mask, arr - max_lp, -np.inf)
+    probs = np.exp(shifted)
+    total = float(np.sum(probs))
+    if not np.isfinite(total) or total <= 0.0:
+        return np.full(n, 1.0 / n, dtype=float)
+    return probs / total
+
+
+def _log_norm_probs(log_probs):
+    """Return log of normalized probabilities, preserving finite tail log-ratios."""
+    arr = np.asarray(log_probs, dtype=float)
+    n = arr.size
+    if n == 0:
+        return arr
+    log_z = _logsumexp(arr)
+    if not np.isfinite(log_z):
+        return np.full(n, -np.log(n), dtype=float)
+    return np.where(np.isfinite(arr), arr - log_z, -np.inf)
+
 
 def forward_back(tree_trellis, trans_probs, like_array, rng=None):
     
@@ -99,7 +139,7 @@ def forward_back(tree_trellis, trans_probs, like_array, rng=None):
         
         Run forward-backwards algorithm to sample a tree path from trellis of candidate trees.
         Unlike in Viterbi algorithm, trees are sampled probabilistically based on the path probs.
-        Note: to prevent numerical underflow in the path probs we work with normalized probs.
+        Note: to prevent numerical overflow/underflow in path probs we normalize in log-space.
         
         Parameters:     
            tree_trellis (list): list of TreeLists containting candidate tree states for each genomic region
@@ -117,38 +157,59 @@ def forward_back(tree_trellis, trans_probs, like_array, rng=None):
     segments = len(tree_trellis)
     tree_states = [len(trees) for trees in tree_trellis]
     max_states = max(tree_states)
-    state_probs = np.zeros((segments,max_states))
+    state_probs = np.zeros((segments, max_states))
+    log_state_probs_norm = np.full((segments, max_states), -np.inf, dtype=float)
     prior = [1.0]*tree_states[0]
     
     # Compute state probs for tree states in region 0 based on priors
     log_state_probs = []
     for st in range(tree_states[0]):
-        log_state_probs.append(np.log(prior[st]) + like_array[0][st]) # always working on log scale
+        log_prior = np.log(prior[st]) if prior[st] > 0.0 else -np.inf
+        log_state_probs.append(log_prior + like_array[0][st]) # always working on log scale
     
     # Normalize (log) probs
     norm_probs = _norm_log_probs(log_state_probs)
+    log_norm = _log_norm_probs(log_state_probs)
     for st in range(tree_states[0]):
         state_probs[0][st] = norm_probs[st]
+        log_state_probs_norm[0][st] = log_norm[st]
     
     # Run forward pass
     for loc in range(1, segments):
         
-        # Compute forward probs (i.e. conditional likelihood of segments seen so far for T1, T2... TN"
+        # Compute forward probs in log-space so extreme logL spreads or tiny
+        # transition probabilities never underflow psum to 0 or produce NaN.
         log_state_probs = []
         for st in range(tree_states[loc]):
-            psum = 0 # sum over prev_states
+            log_terms = np.empty(tree_states[loc-1], dtype=float)
             for prev_st in range(tree_states[loc-1]):
-                psum += state_probs[loc-1][prev_st] * trans_probs[loc][prev_st][st] 
-            log_state_probs.append(np.log(psum) + like_array[loc][st])
+                tp = float(trans_probs[loc][prev_st][st])
+                prev_lp = log_state_probs_norm[loc-1][prev_st]
+                if tp > 0.0 and np.isfinite(prev_lp):
+                    log_terms[prev_st] = prev_lp + np.log(tp)
+                else:
+                    log_terms[prev_st] = -np.inf
+            log_psum = _logsumexp(log_terms)
+            if np.isfinite(log_psum):
+                log_state_probs.append(log_psum + like_array[loc][st])
+            else:
+                log_state_probs.append(-np.inf)
         
         # Normalize (log) probs 
         norm_probs = _norm_log_probs(log_state_probs)
+        log_norm = _log_norm_probs(log_state_probs)
         for st in range(tree_states[loc]):
             state_probs[loc][st] = norm_probs[st]
+            log_state_probs_norm[loc][st] = log_norm[st]
     
-    # Randomly sample state/tree for final loc proportional to probs" 
+    # Randomly sample state/tree for final loc proportional to probs
     final_probs = state_probs[-1][:tree_states[-1]]
-    chosen_st = rng.choice(list(range(tree_states[-1])),1,p=final_probs)[0]
+    final_sum = float(np.sum(final_probs))
+    if not np.isfinite(final_sum) or final_sum <= 0.0:
+        final_probs = np.full(tree_states[-1], 1.0 / tree_states[-1], dtype=float)
+    else:
+        final_probs = final_probs / final_sum
+    chosen_st = rng.choice(list(range(tree_states[-1])), 1, p=final_probs)[0]
     opt = []
     opt.append(chosen_st)
  
@@ -158,14 +219,27 @@ def forward_back(tree_trellis, trans_probs, like_array, rng=None):
     back_prob = like_array[-1][chosen_st] # these are on a log scale
     tree_path.append(tree_trellis[-1][chosen_st])
     for loc in range(segments - 2, -1, -1):
-        weights = []
+        log_weights = np.empty(tree_states[loc], dtype=float)
         for st in range(tree_states[loc]):
-            weights.append(state_probs[loc][st] * trans_probs[loc+1][st][previous]) # did we ever check indexing here?
-        W = weights / np.sum(weights)
-        k = rng.choice(list(range(tree_states[loc])),1,p=W)[0]
-        tprob = trans_probs[loc+1][k][previous]
+            tp = float(trans_probs[loc+1][st][previous])
+            st_lp = log_state_probs_norm[loc][st]
+            if tp > 0.0 and np.isfinite(st_lp):
+                log_weights[st] = st_lp + np.log(tp)
+            else:
+                log_weights[st] = -np.inf
+        if np.any(np.isfinite(log_weights)):
+            W = _norm_log_probs(log_weights)
+        else:
+            fallback = state_probs[loc][:tree_states[loc]]
+            fsum = float(np.sum(fallback))
+            if np.isfinite(fsum) and fsum > 0.0:
+                W = fallback / fsum
+            else:
+                W = np.full(tree_states[loc], 1.0 / tree_states[loc], dtype=float)
+        k = rng.choice(list(range(tree_states[loc])), 1, p=W)[0]
+        tprob = float(trans_probs[loc+1][k][previous])
         previous = k
-        back_prob += like_array[loc][previous] + np.log(tprob)
+        back_prob += like_array[loc][previous] + (np.log(tprob) if tprob > 0.0 else -np.inf)
         opt.append(previous)
         tree_path.append(tree_trellis[loc][previous])
     

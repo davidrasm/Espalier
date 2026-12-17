@@ -10,6 +10,7 @@
 ##
 ############################
 
+import io
 import dendropy
 import logging
 from Espalier.TreeTime import TREE_UNITS_SUBSTITUTIONS, calc_consistent_node_ages
@@ -129,11 +130,11 @@ def remove_deep_root(tree):
     return tree
 
 
-def deep_root_pair(ref,alt):
+def deep_root_pair(ref, alt):
     
     """
     
-        Deep root a pair of trees preserving taxon namespace by writing and reading in new newick trees
+        Deep root a pair of trees preserving a shared taxon namespace in memory.
     
         Parameters:     
            ref (dendropy.Tree): first input tree T1
@@ -141,20 +142,30 @@ def deep_root_pair(ref,alt):
            
         Returns:     
             ref_deep_rooted (dendropy.Tree): ref tree with deep root
-            alt_deep_rooted (dendropy.Tree): ref tree with deep root
+            alt_deep_rooted (dendropy.Tree): alt tree with deep root
     """
     
     ref_deep_rooted = add_deep_root(ref)
     alt_deep_rooted = add_deep_root(alt)
     
-    # Write out and read in newick trees to update taxa namespaces
-    temp_ref_file = 'temp_ref.tre'
-    temp_alt_file = 'temp_alt.tre'
-    ref_deep_rooted.write(path=temp_ref_file,schema='newick',suppress_annotations=True)
-    alt_deep_rooted.write(path=temp_alt_file,schema='newick',suppress_annotations=True)
+    # Serialize and parse in memory to assign a clean shared TaxonNamespace without temp files
+    ref_newick = ref_deep_rooted.as_string(schema='newick', suppress_annotations=True)
+    alt_newick = alt_deep_rooted.as_string(schema='newick', suppress_annotations=True)
     taxa = dendropy.TaxonNamespace()
-    ref_deep_rooted = dendropy.Tree.get(file=open(temp_ref_file, 'r'), schema="newick", rooting="default-rooted", taxon_namespace=taxa)
-    alt_deep_rooted = dendropy.Tree.get(file=open(temp_alt_file, 'r'), schema="newick", rooting="default-rooted", taxon_namespace=taxa)
+    ref_deep_rooted = dendropy.Tree.get(
+        file=io.StringIO(ref_newick),
+        schema="newick",
+        rooting="default-rooted",
+        taxon_namespace=taxa,
+        preserve_underscores=True,
+    )
+    alt_deep_rooted = dendropy.Tree.get(
+        file=io.StringIO(alt_newick),
+        schema="newick",
+        rooting="default-rooted",
+        taxon_namespace=taxa,
+        preserve_underscores=True,
+    )
 
     return ref_deep_rooted, alt_deep_rooted
 

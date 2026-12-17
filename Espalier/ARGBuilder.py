@@ -15,6 +15,7 @@ import logging
 import math
 from operator import attrgetter
 import os
+import tempfile
 
 from Bio import SeqIO
 import dendropy
@@ -88,10 +89,17 @@ class ARGBuilder(object):
             getattr(self.reconciler, 'lower_bound_ratio', None),
             getattr(self.reconciler, 'prior_gamma', None),
             getattr(self.reconciler, 'beam_width', None),
+            getattr(self.reconciler, 'beam_mode', None),
+            getattr(self.reconciler, 'min_alt_logl_gain', None),
             getattr(self.reconciler, 'max_search_nodes', None),
             getattr(self.reconciler, 'canonicalize', None),
             getattr(self.reconciler, 'deduplicate', None),
+            getattr(self.reconciler, 'tree_units', None),
+            getattr(self.reconciler, 'clock_rate', None),
             self.tree_units,
+            self.clock_rate,
+            getattr(self.raxml, 'model', None),
+            getattr(self.raxml, 'precision', None),
         )
 
     @staticmethod
@@ -425,120 +433,143 @@ class ARGBuilder(object):
         logging.info("Building tree trellis")
 
         taxa = ref.taxon_namespace
+        ref_topo_key = _rooted_topology_key(ref)
 
         os.makedirs(self.temp_dir, exist_ok=True)
-        temp_concat_file = os.path.join(self.temp_dir, 'temp_concat_seqs.fasta')
-        Utils.concate_aligns(seq_files, temp_concat_file)
+        with tempfile.TemporaryDirectory(
+            prefix="espalier_trellis_", dir=self.temp_dir
+        ) as run_temp_dir:
+            temp_concat_file = os.path.join(run_temp_dir, 'temp_concat_seqs.fasta')
+            Utils.concate_aligns(seq_files, temp_concat_file)
 
-        tree_trellis = []
-        previous_trees = dendropy.TreeList()
-        sampled_trees = dendropy.TreeList()
-        sources_array = []
+            tree_trellis = []
+            previous_trees = dendropy.TreeList()
+            previous_alt_steps = []
+            sampled_trees = dendropy.TreeList()
+            sources_array = []
 
-        total_length = self.segments[-1].end
-        n_segments = len(self.segments)
-        prior_gamma = getattr(self.reconciler, 'prior_gamma', 0.0)
+            total_length = self.segments[-1].end
+            n_segments = len(self.segments)
+            prior_gamma = getattr(self.reconciler, 'prior_gamma', 0.0)
 
-        for loc in range(n_segments):
-            logging.info("Segment = " + str(loc))
-            seg = self.segments[loc]
+            for loc in range(n_segments):
+                logging.info("Segment = " + str(loc))
+                seg = self.segments[loc]
 
-            alt_file = local_tree_files[loc]
-            with open(alt_file, 'r') as fh:
-                local_tree = dendropy.Tree.get(
-                    file=fh,
-                    schema="newick",
-                    rooting="default-rooted",
-                    taxon_namespace=taxa,
-                    preserve_underscores=True,
+                alt_file = local_tree_files[loc]
+                with open(alt_file, 'r') as fh:
+                    local_tree = dendropy.Tree.get(
+                        file=fh,
+                        schema="newick",
+                        rooting="default-rooted",
+                        taxon_namespace=taxa,
+                        preserve_underscores=True,
+                    )
+
+                maf = MAF.get_maf_4cut(ref, local_tree)
+                ml_alt_steps = max(0, len(maf) - 1)
+                sampled_rec_trees = list(
+                    self.reconciler(
+                        ref, local_tree, maf.clone(), temp_concat_file, seg.start, seg.end
+                    )
                 )
 
-            maf = MAF.get_maf_4cut(ref, local_tree)
-            sampled_rec_trees = self.reconciler(
-                ref, local_tree, maf.clone(), temp_concat_file, seg.start, seg.end
-            )
+                left_dists = np.abs(np.arange(0, seg.start) - seg.start)
+                right_dists = np.abs(np.arange(seg.end, total_length) - seg.end)
+                if prior_gamma == 0.0:
+                    site_weights = None
+                else:
+                    site_weights = np.ones(total_length, dtype=float)
+                    if seg.start > 0:
+                        site_weights[:seg.start] = np.exp(-prior_gamma * left_dists)
+                    if seg.end < total_length:
+                        site_weights[seg.end:] = np.exp(-prior_gamma * right_dists)
 
-            left_dists = np.abs(np.arange(0, seg.start) - seg.start)
-            right_dists = np.abs(np.arange(seg.end, total_length) - seg.end)
-            if prior_gamma == 0.0:
-                site_weights = None
-            else:
-                site_weights = np.ones(total_length, dtype=float)
-                if seg.start > 0:
-                    site_weights[:seg.start] = np.exp(-prior_gamma * left_dists)
-                if seg.end < total_length:
-                    site_weights[seg.end:] = np.exp(-prior_gamma * right_dists)
-
-            # Score all trees carried from the previous segment in one batched RAxML call
-            new_sample_count = len(sampled_rec_trees)
-            prev_list = list(previous_trees)
-            if prev_list:
-                seg_branch_scale = 1.0
-                if self.tree_units == TREE_UNITS_DATED:
-                    if self.clock_rate is not None and float(self.clock_rate) > 0.0:
-                        seg_branch_scale = float(self.clock_rate)
+                # Score all trees carried from the previous segment in one batched RAxML call
+                new_sample_count = len(sampled_rec_trees)
+                prev_list = list(previous_trees)
+                if prev_list:
+                    seg_branch_scale = 1.0
+                    if self.tree_units == TREE_UNITS_DATED:
+                        if self.clock_rate is not None and float(self.clock_rate) > 0.0:
+                            seg_branch_scale = float(self.clock_rate)
+                        else:
+                            seg_branch_scale = estimate_tree_clock_scale(local_tree, seq_files[loc])
+                    if hasattr(self.raxml, "get_site_likelihoods_batch"):
+                        prev_site_batches = self.raxml.get_site_likelihoods_batch(
+                            prev_list, temp_concat_file, branch_scale=seg_branch_scale
+                        )
                     else:
-                        seg_branch_scale = estimate_tree_clock_scale(local_tree, seq_files[loc])
-                if hasattr(self.raxml, "get_site_likelihoods_batch"):
-                    prev_site_batches = self.raxml.get_site_likelihoods_batch(
-                        prev_list, temp_concat_file, branch_scale=seg_branch_scale
-                    )
-                else:
-                    prev_site_batches = []
-                    for tr in prev_list:
-                        tree_file = os.path.join(self.temp_dir, 'temp_ref.tre')
-                        tr.write(
-                            path=tree_file,
-                            schema='newick',
-                            suppress_annotations=True,
-                            suppress_rooting=True,
+                        prev_site_batches = []
+                        for prev_idx, tr in enumerate(prev_list):
+                            tree_file = os.path.join(
+                                run_temp_dir, f'temp_ref_seg{loc}_{prev_idx}.tre'
+                            )
+                            tr.write(
+                                path=tree_file,
+                                schema='newick',
+                                suppress_annotations=True,
+                                suppress_rooting=True,
+                            )
+                            prev_site_batches.append(
+                                self.raxml.get_site_likelihoods(tree_file, temp_concat_file)
+                            )
+                    for tr, prev_k, site_likes in zip(
+                        prev_list, previous_alt_steps, prev_site_batches
+                    ):
+                        tr_like = (
+                            float(np.sum(site_likes))
+                            if site_weights is None
+                            else float(np.dot(site_likes, site_weights))
                         )
-                        prev_site_batches.append(
-                            self.raxml.get_site_likelihoods(tree_file, temp_concat_file)
+                        if prev_k > 0:
+                            tr_alt_steps = int(prev_k)
+                        elif _rooted_topology_key(tr) == ref_topo_key:
+                            tr_alt_steps = 0
+                        else:
+                            tr_alt_steps = max(1, int(MAF.get_spr_dist(ref, tr)))
+                        sampled_rec_trees.append(
+                            ReconciledTree(
+                                parent=None,
+                                tree=tr,
+                                index='Previous',
+                                like=tr_like,
+                                source='Previous',
+                                alt_steps=tr_alt_steps,
+                            )
                         )
-                for tr, site_likes in zip(prev_list, prev_site_batches):
-                    tr_like = (
-                        float(np.sum(site_likes))
-                        if site_weights is None
-                        else float(np.dot(site_likes, site_weights))
-                    )
-                    sampled_rec_trees.append(
-                        ReconciledTree(
-                            parent=None,
-                            tree=tr,
-                            index='Previous',
-                            like=tr_like,
-                            source='Previous',
+
+                if len(sampled_rec_trees) > self.max_sample_size:
+                    if getattr(self.reconciler, "beam_mode", "likelihood") == "pareto":
+                        sampled_rec_trees = Reconciler.select_pareto_beam(
+                            sampled_rec_trees, self.max_sample_size
                         )
-                    )
+                    else:
+                        sampled_rec_trees.sort(key=lambda x: x.like)
+                        sampled_rec_trees = sampled_rec_trees[-self.max_sample_size:]
+                sampled_sources = [s.source for s in sampled_rec_trees]
 
-            if len(sampled_rec_trees) > self.max_sample_size:
-                if getattr(self.reconciler, "beam_mode", "likelihood") == "pareto":
-                    sampled_rec_trees = Reconciler.select_pareto_beam(
-                        sampled_rec_trees, self.max_sample_size
-                    )
-                else:
-                    sampled_rec_trees.sort(key=lambda x: x.like)
-                    sampled_rec_trees = sampled_rec_trees[-self.max_sample_size:]
-            sampled_sources = [s.source for s in sampled_rec_trees]
+                previous_count = sum(1 for n in sampled_rec_trees if n.index == 'Previous')
 
-            previous_count = sum(1 for n in sampled_rec_trees if n.index == 'Previous')
+                sampled_trees = dendropy.TreeList()
+                sampled_trees.taxon_namespace = ref.taxon_namespace
+                next_previous_alt_steps = []
+                for nd in sampled_rec_trees:
+                    sampled_trees.append(nd.tree.clone(depth=2))
+                    next_previous_alt_steps.append(int(getattr(nd, "alt_steps", 0)))
 
-            sampled_trees = dendropy.TreeList()
-            sampled_trees.taxon_namespace = ref.taxon_namespace
-            for nd in sampled_rec_trees:
-                sampled_trees.append(nd.tree.clone(depth=2))
+                sampled_trees.append(local_tree)
+                sampled_sources.append('ML')
+                next_previous_alt_steps.append(ml_alt_steps)
 
-            sampled_trees.append(local_tree)
-            sampled_sources.append('ML')
+                logging.info(f"Newly sampled trees : {new_sample_count}" + "; Previously sampled: " + f"{previous_count}")
 
-            logging.info(f"Newly sampled trees : {new_sample_count}" + "; Previously sampled: " + f"{previous_count}")
+                tree_trellis.append(sampled_trees)
+                previous_trees = sampled_trees
+                previous_alt_steps = next_previous_alt_steps
+                sources_array.append(sampled_sources)
 
-            tree_trellis.append(sampled_trees)
-            previous_trees = sampled_trees
-            sources_array.append(sampled_sources)
-
-        return tree_trellis, sources_array
+            return tree_trellis, sources_array
 
     def _get_genome_segments(self, seq_files):
         """
@@ -584,16 +615,21 @@ class ARGBuilder(object):
             else:
                 tree_likes = []
                 os.makedirs(self.temp_dir, exist_ok=True)
-                for tr in trees:
-                    temp_tree_file = os.path.join(self.temp_dir, "temp_ref.tre")
-                    tr.write(
-                        path=temp_tree_file,
-                        schema='newick',
-                        suppress_annotations=True,
-                        suppress_rooting=True,
-                    )
-                    logL = self.raxml.get_tree_likelihood(temp_tree_file, seq_file)
-                    tree_likes.append(logL)
+                with tempfile.TemporaryDirectory(
+                    prefix="espalier_like_", dir=self.temp_dir
+                ) as run_temp_dir:
+                    for idx, tr in enumerate(trees):
+                        temp_tree_file = os.path.join(
+                            run_temp_dir, f"temp_ref_{loc}_{idx}.tre"
+                        )
+                        tr.write(
+                            path=temp_tree_file,
+                            schema='newick',
+                            suppress_annotations=True,
+                            suppress_rooting=True,
+                        )
+                        logL = self.raxml.get_tree_likelihood(temp_tree_file, seq_file)
+                        tree_likes.append(logL)
             like_array.append(tree_likes)
 
         return like_array
@@ -882,42 +918,86 @@ def find_recombinant_edge(tree, subtree_taxa, recomb_time=None, tree_units=TREE_
 
     calc_consistent_node_ages(tree, tree_units=tree_units)
 
+    target_taxa = set(subtree_taxa)
+    target_size = len(target_taxa)
+
+    # Single O(N) postorder pass for descendant leaf counts and target-taxon matches.
+    # Falls back to set-union only if duplicate leaf taxon labels appear in tree.
+    total_leaves = {}
+    matched_leaves = {}
+    seen_labels = set()
+    has_duplicate_labels = False
+    for node in tree.postorder_node_iter():
+        if node.is_leaf():
+            label = node.taxon.label if node.taxon is not None else None
+            if label in seen_labels:
+                has_duplicate_labels = True
+            else:
+                seen_labels.add(label)
+            total_leaves[node] = 1
+            matched_leaves[node] = 1 if label in target_taxa else 0
+        else:
+            tot = 0
+            mat = 0
+            for ch in node.child_node_iter():
+                tot += total_leaves[ch]
+                mat += matched_leaves[ch]
+            total_leaves[node] = tot
+            matched_leaves[node] = mat
+
+    leaf_sets = None
+    if has_duplicate_labels:
+        leaf_sets = {}
+        for node in tree.postorder_node_iter():
+            if node.is_leaf():
+                leaf_sets[node] = (
+                    frozenset((node.taxon.label,))
+                    if node.taxon is not None
+                    else frozenset()
+                )
+            else:
+                merged = set()
+                for ch in node.child_node_iter():
+                    merged.update(leaf_sets[ch])
+                leaf_sets[node] = frozenset(merged)
+
     candidates = []
     for order_idx, edge in enumerate(tree.postorder_edge_iter()):
-        if edge.head_node is None:
+        child_node = edge.head_node
+        if child_node is None:
             continue
-        edge_taxa = {lf.taxon.label for lf in edge.head_node.leaf_iter()}
-        if not subtree_taxa.issubset(edge_taxa):
-            continue
+        if has_duplicate_labels:
+            edge_taxa = leaf_sets[child_node]
+            if not target_taxa.issubset(edge_taxa):
+                continue
+            extra_taxa = len(edge_taxa) - len(subtree_taxa)
+        else:
+            if matched_leaves[child_node] != target_size:
+                continue
+            extra_taxa = total_leaves[child_node] - len(subtree_taxa)
 
         parent_node = edge.tail_node
-        child_node = edge.head_node
         child_time = float(child_node.age)
         if parent_node is None:
             parent_time = child_time + float(edge.length or 0.0)
         else:
             parent_time = float(parent_node.age)
-        extra_taxa = len(edge_taxa) - len(subtree_taxa)
         if recomb_time is None:
-            candidates.append((order_idx, extra_taxa, edge, parent_time, child_time))
-        else:
-            time_violation = 0.0
-            if recomb_time > parent_time:
-                time_violation = recomb_time - parent_time
-            elif recomb_time < child_time:
-                time_violation = child_time - recomb_time
-            edge_span = max(parent_time - child_time, 0.0)
-            candidates.append(
-                (time_violation, extra_taxa, edge_span, order_idx, edge, parent_time, child_time)
-            )
+            return edge, parent_time, child_time
+        time_violation = 0.0
+        if recomb_time > parent_time:
+            time_violation = recomb_time - parent_time
+        elif recomb_time < child_time:
+            time_violation = child_time - recomb_time
+        edge_span = max(parent_time - child_time, 0.0)
+        candidates.append(
+            (time_violation, extra_taxa, edge_span, order_idx, edge, parent_time, child_time)
+        )
 
     if not candidates:
         raise ValueError("Could not find attachment edge for recombinant subtree")
 
-    if recomb_time is None:
-        _, _, attachment_edge, parent_time, child_time = candidates[0]
-    else:
-        _, _, _, _, attachment_edge, parent_time, child_time = min(candidates)
+    _, _, _, _, attachment_edge, parent_time, child_time = min(candidates)
 
     return attachment_edge, parent_time, child_time
 
@@ -1033,7 +1113,6 @@ def add_path_rec_nodes(tree_path, rng=None, time_placement="random", tree_units=
             tree = add_rec_node(
                 tree, rec_edge, rn.recomb_time, tree_units=tree_units
             )
-            tree.encode_bipartitions(suppress_unifurcations=False)
         # Write back in case add_rec_node deep-rooted and returned a new Tree instance.
         tree_path[tree_idx] = tree
 
