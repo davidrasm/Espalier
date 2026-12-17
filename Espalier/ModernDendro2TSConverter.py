@@ -86,6 +86,8 @@ def fix_time_constraints_vectorized(
         tables.edges.child,
         epsilon=epsilon,
         max_iterations=max_iterations,
+        edge_left=tables.edges.left,
+        edge_right=tables.edges.right,
     )
 
     tables.nodes.set_columns(

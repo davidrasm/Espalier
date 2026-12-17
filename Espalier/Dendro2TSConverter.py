@@ -19,7 +19,15 @@ import numpy as np
 import pandas as pd
 import tskit
 
-from Espalier.ARGNodeTypes import RECOMBINANT_FLAG, SAMPLE_FLAG, is_recombinant
+from Espalier.ARGNodeTypes import (
+    RECOMBINANT_FLAG,
+    SAMPLE_FLAG,
+    _cluster_records_by_time,
+    _intervals_overlap,
+    _normalize_intervals,
+    _pair_cluster_records,
+    is_recombinant,
+)
 from Espalier.TreeTime import (
     TREE_UNITS_DATED,
     TREE_UNITS_SUBSTITUTIONS,
@@ -242,8 +250,15 @@ def _repair_node_times(
     edge_child,
     epsilon=None,
     max_iterations=200,
+    edge_left=None,
+    edge_right=None,
 ):
     """Repair time[parent] > time[child] violations while keeping twin recombinant parents equal.
+
+    Links twin recombinant parents across both direct-child pairs (Pass 1) and
+    stacked recombinant chains sharing the same underlying non-recombinant base
+    lineage (Pass 2, mirroring ``ARGNodeTypes.pair_recombination_events_from_arrays``),
+    with a fallback for drifted 2-parent direct twins.
 
     Returns ``(repaired_times, total_fixes, iterations_used)``.
     """
@@ -251,39 +266,119 @@ def _repair_node_times(
     flags = np.asarray(flags, dtype=np.int64)
     eps = default_time_epsilon(times) if epsilon is None else float(epsilon)
 
+    has_intervals = edge_left is not None and edge_right is not None
     parent_to_children = {}
     child_to_recomb_parents = {}
-    for parent, child in zip(edge_parent, edge_child):
-        parent = int(parent)
-        child = int(child)
-        children_list = parent_to_children.setdefault(parent, [])
-        if child not in children_list:
-            children_list.append(child)
-        if is_recombinant(int(flags[parent])):
-            child_to_recomb_parents.setdefault(child, set()).add(parent)
+    recomb_intervals = {}
+    if has_intervals:
+        for parent, child, left, right in zip(edge_parent, edge_child, edge_left, edge_right):
+            parent = int(parent)
+            child = int(child)
+            children_list = parent_to_children.setdefault(parent, [])
+            if child not in children_list:
+                children_list.append(child)
+            if is_recombinant(int(flags[parent])):
+                child_to_recomb_parents.setdefault(child, set()).add(parent)
+                recomb_intervals.setdefault((child, parent), []).append(
+                    (float(left), float(right))
+                )
+    else:
+        for parent, child in zip(edge_parent, edge_child):
+            parent = int(parent)
+            child = int(child)
+            children_list = parent_to_children.setdefault(parent, [])
+            if child not in children_list:
+                children_list.append(child)
+            if is_recombinant(int(flags[parent])):
+                child_to_recomb_parents.setdefault(child, set()).add(parent)
 
     twin_of = {}
-    for rec_parents in child_to_recomb_parents.values():
-        if len(rec_parents) == 2:
-            p1, p2 = sorted(rec_parents)
+    residual_records = []
+
+    def _link_twins(p1, p2):
+        if p1 != p2 and p1 not in twin_of and p2 not in twin_of:
             twin_of[p1] = p2
             twin_of[p2] = p1
-        elif len(rec_parents) > 2:
-            ordered = sorted(rec_parents, key=lambda p: (float(times[p]), p))
-            cluster = [ordered[0]]
-            clusters = []
-            for p in ordered[1:]:
-                if math.isclose(float(times[p]), float(times[cluster[0]]), rel_tol=1e-9, abs_tol=1e-12):
-                    cluster.append(p)
+
+    # Pass 1: pair equal-time twin recombinant parents directly on each child.
+    for child, rec_parents in sorted(child_to_recomb_parents.items()):
+        records = [
+            {
+                "parent": p,
+                "direct_child": child,
+                "time": float(times[p]),
+                "merged_intervals": (
+                    _normalize_intervals(recomb_intervals[(child, p)])
+                    if has_intervals
+                    else []
+                ),
+            }
+            for p in sorted(rec_parents)
+        ]
+        for cluster in _cluster_records_by_time(records):
+            if has_intervals:
+                pairs, leftovers = _pair_cluster_records(cluster, require_adjacent=False)
+                for rec_a, rec_b in pairs:
+                    _link_twins(rec_a["parent"], rec_b["parent"])
+                residual_records.extend(leftovers)
+            elif len(cluster) == 2:
+                _link_twins(cluster[0]["parent"], cluster[1]["parent"])
+            else:
+                residual_records.extend(cluster)
+
+    # Pass 2: pair residual equal-time recombinant parents stacked along unary
+    # recombinant chains sharing the same underlying non-recombinant base lineage.
+    unpaired_records = []
+    if residual_records:
+        base_cache = {}
+
+        def _base_lineage(node_id):
+            if node_id in base_cache:
+                return base_cache[node_id]
+            cur = int(node_id)
+            seen = {cur}
+            while is_recombinant(int(flags[cur])):
+                cur_children = parent_to_children.get(cur)
+                if not cur_children or len(cur_children) != 1:
+                    break
+                nxt = cur_children[0]
+                if nxt in seen:
+                    break
+                seen.add(nxt)
+                cur = nxt
+            base_cache[node_id] = cur
+            return cur
+
+        residuals_by_base = {}
+        for rec in residual_records:
+            base = _base_lineage(rec["direct_child"])
+            residuals_by_base.setdefault(base, []).append(rec)
+
+        for _, base_recs in sorted(residuals_by_base.items()):
+            for cluster in _cluster_records_by_time(base_recs):
+                if has_intervals:
+                    pairs, leftovers = _pair_cluster_records(cluster, require_adjacent=True)
+                    for rec_a, rec_b in pairs:
+                        _link_twins(rec_a["parent"], rec_b["parent"])
+                    unpaired_records.extend(leftovers)
+                elif len(cluster) == 2:
+                    _link_twins(cluster[0]["parent"], cluster[1]["parent"])
                 else:
-                    clusters.append(cluster)
-                    cluster = [p]
-            clusters.append(cluster)
-            for grp in clusters:
-                if len(grp) == 2:
-                    p1, p2 = sorted(grp)
-                    twin_of[p1] = p2
-                    twin_of[p2] = p1
+                    unpaired_records.extend(cluster)
+
+    # Pass 3: legacy drifted-timestamp fallback when a direct child has exactly
+    # two otherwise-unpaired recombinant parents with disjoint intervals.
+    if unpaired_records:
+        unpaired_by_child = {}
+        for rec in unpaired_records:
+            unpaired_by_child.setdefault(rec["direct_child"], []).append(rec)
+        for recs in unpaired_by_child.values():
+            if len(recs) == 2:
+                rec_a, rec_b = recs
+                if not has_intervals or not _intervals_overlap(
+                    rec_a["merged_intervals"], rec_b["merged_intervals"]
+                ):
+                    _link_twins(rec_a["parent"], rec_b["parent"])
 
     total_fixes = 0
     iterations_used = 0
@@ -636,6 +731,8 @@ def fix_time_constraints(edge_df, node_df, epsilon=None, max_iterations=200):
         edge_df['child'],
         epsilon=epsilon,
         max_iterations=max_iterations,
+        edge_left=edge_df['left'] if 'left' in edge_df.columns else None,
+        edge_right=edge_df['right'] if 'right' in edge_df.columns else None,
     )
     node_df['time'] = times
     if total_fixes > 0:

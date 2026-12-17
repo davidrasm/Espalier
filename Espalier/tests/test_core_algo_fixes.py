@@ -990,3 +990,41 @@ def test_reconciler_site_trimming_and_divergence_scaling_parity_with_raxml(tmp_p
     assert likes[0][0] == pytest.approx(likes[0][1], abs=1e-6)
     assert cons_slow.length() == pytest.approx(orig_slow_len, abs=1e-12)
 
+
+def test_add_rec_node_preserves_stacked_rec_to_rec_edge_lengths_and_twin_pairing():
+    """Regression for #24 P1: stacked recombinant insertions must not collapse rec->rec edges to 0.0."""
+    from Espalier import ModernDendro2TSConverter
+    from Espalier.ARGNodeTypes import summarize_recombination_events
+    from Espalier.Reconciler import reconcile_linked_heights
+
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D", "E", "F"])
+    t0 = _tree("(((A:1,B:1):1,C:2):2,((D:1,E:1):1,F:2):2);", ns)
+    t1 = _tree("((B:2,(A:1,C:1):1):2,((D:1,E:1):1,F:2):2);", ns)
+    t2 = _tree("((B:2,C:2):2,((D:1,E:1):1,(A:1,F:1):1):2);", ns)
+
+    path = reconcile_linked_heights([t0, t1, t2], tree_units="dated")
+    path = _jitter_coal_times(path, tree_units="dated")
+    path_rec, n_added = add_path_rec_nodes(
+        path, rng=np.random.default_rng(7), tree_units="dated"
+    )
+    assert n_added == 4
+
+    # Verify stacked rec -> rec edge in middle segment (seg 1) is strictly positive.
+    stacked_lengths = []
+    for tree in path_rec:
+        for node in tree.postorder_internal_node_iter():
+            if len(node.child_nodes()) == 1 and node.parent_node is not None:
+                parent = node.parent_node
+                if len(parent.child_nodes()) == 1 and parent.parent_node is not None:
+                    stacked_lengths.append(float(node.edge.length))
+    assert stacked_lengths, "Expected at least one stacked rec -> rec edge on seg 1"
+    assert all(length > 0.0 for length in stacked_lengths)
+
+    ts = ModernDendro2TSConverter.convert(
+        path_rec, [(0, 100), (100, 200), (200, 300)], tree_units="dated"
+    )
+    summary = summarize_recombination_events(ts)
+    assert summary["n_events"] == 2
+    assert summary["unpaired_recomb_node_ids"] == []
+
+

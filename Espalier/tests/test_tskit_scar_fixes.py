@@ -694,3 +694,56 @@ def test_simultaneous_two_recomb_pairs_on_same_child_and_multi_pair_twin_repair(
     assert times[1] == times[2] and times[1] > times[0]
     assert times[3] == times[4] and times[3] > times[0]
     assert times[5] == pytest.approx(10.0)
+
+
+def test_repair_node_times_synchronizes_pass2_stacked_chain_recombinant_twins():
+    """Regression for #24 P2: stacked-chain recombinant twins stay synchronized during time repair."""
+    # Graph:
+    #   c(0) @ 0.0 -> r1_L(1) @ 1.0 [0, 100)
+    #   c(0) @ 0.0 -> r1_R(2) @ 1.0 [100, 200)
+    #   r1_R(2) @ 1.0 -> r2_L(3) @ 0.5 [100, 200)   (inverted below r1_R!)
+    #   c(0) @ 0.0 -> r2_R(4) @ 0.5 [200, 300)      (Pass-2 stacked twin of r2_L)
+    #   root(5) @ 5.0 above all recombinant nodes
+    node_df = pd.DataFrame(
+        [
+            {"flags": SAMPLE_FLAG, "time": 0.0, "population": -1, "metadata": "C"},
+            {"flags": RECOMBINANT_FLAG, "time": 1.0, "population": -1, "metadata": None},
+            {"flags": RECOMBINANT_FLAG, "time": 1.0, "population": -1, "metadata": None},
+            {"flags": RECOMBINANT_FLAG, "time": 0.5, "population": -1, "metadata": None},
+            {"flags": RECOMBINANT_FLAG, "time": 0.5, "population": -1, "metadata": None},
+            {"flags": 0, "time": 5.0, "population": -1, "metadata": None},
+        ]
+    )
+    edge_df = pd.DataFrame(
+        [
+            {"left": 0.0, "right": 100.0, "parent": 1, "child": 0},
+            {"left": 100.0, "right": 200.0, "parent": 2, "child": 0},
+            {"left": 100.0, "right": 200.0, "parent": 3, "child": 2},
+            {"left": 200.0, "right": 300.0, "parent": 4, "child": 0},
+            {"left": 0.0, "right": 100.0, "parent": 5, "child": 1},
+            {"left": 100.0, "right": 200.0, "parent": 5, "child": 3},
+            {"left": 200.0, "right": 300.0, "parent": 5, "child": 4},
+        ]
+    )
+
+    eps = 1e-3
+    repaired_df = Dendro2TSConverter.fix_time_constraints(edge_df, node_df, epsilon=eps)
+    times = repaired_df["time"].to_numpy()
+
+    assert times[1] == pytest.approx(times[2])
+    assert times[3] == pytest.approx(times[4])
+    assert times[3] > times[2]
+    assert times[5] > times[3]
+
+    # Modern vectorized path must produce identical synchronized times and preserve 2 paired events.
+    tables = Dendro2TSConverter._build_tables_from_dfs(edge_df, node_df, 300.0)
+    repaired_tables, _, _ = ModernDendro2TSConverter.fix_time_constraints_vectorized(
+        tables, epsilon=eps
+    )
+    np.testing.assert_allclose(times, repaired_tables.nodes.time, rtol=0.0, atol=1e-15)
+    repaired_tables.sort()
+    ts = repaired_tables.tree_sequence()
+    summary = summarize_recombination_events(ts)
+    assert summary["n_events"] == 2
+    assert summary["unpaired_recomb_node_ids"] == []
+

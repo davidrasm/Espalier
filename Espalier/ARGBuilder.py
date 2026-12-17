@@ -950,6 +950,14 @@ def add_rec_node(tree, attachment_edge, recomb_time, midpoint=False, tree_units=
         attachment_child_node = attachment_edge.head_node
 
     attachment_edge_length = attachment_child_node.edge_length or 0.0
+    attachment_parent_age = None
+    if not midpoint:
+        # Compute parent age BEFORE inserting graft_node / pruning attachment_child_node,
+        # otherwise pruning a unifurcating recombinant parent's sole child resets its age to 0.0
+        # (and pruning the deeper child of a non-ultrametric bifurcating parent shifts its age).
+        calc_consistent_node_ages(tree, tree_units=tree_units)
+        attachment_parent_age = float(attachment_parent_node.age)
+
     graft_node = attachment_parent_node.new_child()
 
     child_subtree = TreeOps.extract_subtree(tree, attachment_child_node)
@@ -970,8 +978,7 @@ def add_rec_node(tree, attachment_edge, recomb_time, midpoint=False, tree_units=
     if midpoint:
         graft_node.edge.length = attachment_edge_length / 2.0
     else:
-        calc_consistent_node_ages(tree, tree_units=tree_units)
-        graft_node_edge_length = float(attachment_parent_node.age) - float(recomb_time)
+        graft_node_edge_length = attachment_parent_age - float(recomb_time)
         if graft_node_edge_length >= 0.0:
             graft_node.edge.length = graft_node_edge_length
         else:
