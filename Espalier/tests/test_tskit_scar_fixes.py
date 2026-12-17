@@ -421,3 +421,276 @@ def test_ab_testing_modern_converter_wrapper_compatibility():
     assert "metrics" in comparison
     assert comparison["metrics"]["Original_trees"] == ts_orig.num_trees
     assert comparison["metrics"]["Modern_trees"] == ts_mod.num_trees
+
+
+# ---------------------------------------------------------------------------
+# 6. Multi-breakpoint recombinant pairing & SCAR timing accuracy (#12 item 2)
+# ---------------------------------------------------------------------------
+
+def test_multi_breakpoint_child_two_distinct_timestamps_exact_scar_and_boundary_mle():
+    tables = tskit.TableCollection(400.0)
+    s0 = tables.nodes.add_row(flags=SAMPLE_FLAG, time=0.0)
+    r1a = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=2.0)
+    r1b = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=2.0)
+    r2a = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=5.0)
+    r2b = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=5.0)
+    root = tables.nodes.add_row(flags=0, time=10.0)
+
+    tables.edges.add_row(0.0, 100.0, r1a, s0)
+    tables.edges.add_row(100.0, 200.0, r1b, s0)
+    tables.edges.add_row(200.0, 300.0, r2a, s0)
+    tables.edges.add_row(300.0, 400.0, r2b, s0)
+    tables.edges.add_row(0.0, 100.0, root, r1a)
+    tables.edges.add_row(100.0, 200.0, root, r1b)
+    tables.edges.add_row(200.0, 300.0, root, r2a)
+    tables.edges.add_row(300.0, 400.0, root, r2b)
+    tables.sort()
+    ts = tables.tree_sequence()
+    proxy = _NoTablesProxy(ts)
+
+    summary = summarize_recombination_events(proxy)
+    assert summary["n_events"] == 2
+    assert summary["n_recomb_nodes"] == 4
+    assert summary["paired_recomb_node_ids"] == sorted([r1a, r1b, r2a, r2b])
+    assert summary["unpaired_recomb_node_ids"] == []
+    assert summary["children_with_unpaired_recomb_parents"] == []
+    assert [ev["parents"] for ev in summary["events"]] == [[r1a, r1b], [r2a, r2b]]
+    assert [ev["time"] for ev in summary["events"]] == [2.0, 5.0]
+
+    # Exact uniform SCAR accounting:
+    # [0, 2): k=1 (s0: 399 links) -> exposure 798, coal_wait 0
+    # t=2:    event_prob = r * 399
+    # [2, 5): k=3 (s0: 199, r1a: 99, r1b: 99 -> 397 links) -> exposure 1191, coal_wait -3*3=-9
+    # t=5:    event_prob = r * 199
+    # [5,10): k=4 (r1a, r1b, r2a, r2b -> 396 links) -> exposure 1980, coal_wait -6*5=-30
+    # Total exposure = 3969.0, coal_wait = -39.0, observed events = 2.
+    scar = SCAR(1e-3, [[0]], 1.0, 400, bounds=(0.0, 10.0))
+    rate = 1e-3
+    nll = scar.compute_neg_log_like(rate, proxy)
+    expected_exposure = 399.0 * 2.0 + 397.0 * 3.0 + 396.0 * 5.0
+    expected_nll = -(
+        math.log(rate * 399.0)
+        + math.log(rate * 199.0)
+        - 39.0
+        - rate * expected_exposure
+    )
+    assert scar.last_likelihood_diagnostics["observed_recombination_events"] == 2
+    assert scar.last_likelihood_diagnostics["recomb_exposure"] == pytest.approx(expected_exposure, rel=1e-12)
+    assert nll == pytest.approx(expected_nll, rel=1e-12)
+    assert scar.opt_MLE(proxy) == pytest.approx(2.0 / expected_exposure, rel=1e-12)
+
+    # Exact BoundarySCAR accounting with boundaries [100, 200, 300]:
+    # [0, 2): s0 has 3 boundaries -> 6.0
+    # [2, 5): s0 keeps remaining [200, 400) -> 1 boundary (300) -> 3.0; r1a, r1b have 0
+    # [5,10): all 4 parents have 0 boundaries -> 0.0
+    # Total exposure = 9.0, 2 events (1 compatible boundary each at t=2 and t=5).
+    bscar = BoundarySCAR(0.1, [[0]], 1.0, 400, [100, 200, 300], bounds=(0.0, 10.0))
+    bnll = bscar.compute_neg_log_like(0.1, proxy)
+    expected_bnll = -(2.0 * math.log(0.1 * 1.0) - 39.0 - 0.1 * 9.0)
+    assert bscar.last_likelihood_diagnostics["observed_recombination_events"] == 2
+    assert bscar.last_likelihood_diagnostics["recomb_exposure"] == pytest.approx(9.0, rel=1e-12)
+    assert bnll == pytest.approx(expected_bnll, rel=1e-12)
+    assert bscar.opt_MLE(proxy) == pytest.approx(2.0 / 9.0, rel=1e-12)
+
+
+def test_multi_breakpoint_child_three_distinct_timestamps_exact_exposure_and_mle():
+    tables = tskit.TableCollection(600.0)
+    s0 = tables.nodes.add_row(flags=SAMPLE_FLAG, time=0.0)
+    r1a = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=1.0)
+    r1b = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=1.0)
+    r2a = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=2.0)
+    r2b = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=2.0)
+    r3a = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=3.0)
+    r3b = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=3.0)
+    root = tables.nodes.add_row(flags=0, time=5.0)
+
+    for left, right, parent in (
+        (0.0, 100.0, r1a),
+        (100.0, 200.0, r1b),
+        (200.0, 300.0, r2a),
+        (300.0, 400.0, r2b),
+        (400.0, 500.0, r3a),
+        (500.0, 600.0, r3b),
+    ):
+        tables.edges.add_row(left, right, parent, s0)
+        tables.edges.add_row(left, right, root, parent)
+    tables.sort()
+    ts = tables.tree_sequence()
+
+    summary = summarize_recombination_events(ts)
+    assert summary["n_events"] == 3
+    assert summary["n_recomb_nodes"] == 6
+    assert summary["unpaired_recomb_node_ids"] == []
+    assert [ev["time"] for ev in summary["events"]] == [1.0, 2.0, 3.0]
+
+    # Uniform SCAR:
+    # [0,1): k=1 (599 links) -> exp=599, pairs=0
+    # [1,2): k=3 (399 + 2*99 = 597) -> exp=597, pairs=3
+    # [2,3): k=5 (199 + 4*99 = 595) -> exp=595, pairs=10
+    # [3,5): k=6 (6*99 = 594) -> exp=1188, pairs=15 (dt=2 -> -30)
+    # Total exp = 2979, total coal_wait = -(0 + 3 + 10 + 30) = -43.
+    scar = SCAR(1e-3, [[0]], 1.0, 600, bounds=(0.0, 10.0))
+    rate = 1e-3
+    nll = scar.compute_neg_log_like(rate, ts)
+    expected_exp = 599.0 + 597.0 + 595.0 + 594.0 * 2.0
+    expected_nll = -(
+        math.log(rate * 599.0)
+        + math.log(rate * 399.0)
+        + math.log(rate * 199.0)
+        - 43.0
+        - rate * expected_exp
+    )
+    assert scar.last_likelihood_diagnostics["observed_recombination_events"] == 3
+    assert scar.last_likelihood_diagnostics["recomb_exposure"] == pytest.approx(expected_exp, rel=1e-12)
+    assert nll == pytest.approx(expected_nll, rel=1e-12)
+    assert scar.opt_MLE(ts) == pytest.approx(3.0 / expected_exp, rel=1e-12)
+
+    # BoundarySCAR with boundaries [100, 200, 300, 400, 500]:
+    # [0,1): 5 boundaries -> 5.0; [1,2): 3 -> 3.0; [2,3): 1 -> 1.0; [3,5): 0 -> 0.0.
+    bscar = BoundarySCAR(0.1, [[0]], 1.0, 600, [100, 200, 300, 400, 500], bounds=(0.0, 10.0))
+    assert bscar.opt_MLE(ts) == pytest.approx(3.0 / 9.0, rel=1e-12)
+    assert bscar.last_likelihood_diagnostics["observed_recombination_events"] == 3
+    assert bscar.last_likelihood_diagnostics["recomb_exposure"] == pytest.approx(9.0, rel=1e-12)
+
+
+def test_multi_breakpoint_mixed_paired_and_unpaired_on_same_child():
+    tables = tskit.TableCollection(500.0)
+    s0 = tables.nodes.add_row(flags=SAMPLE_FLAG, time=0.0)
+    r1a = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=1.0)
+    r1b = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=1.0)
+    r_unpaired = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=2.0)
+    r2a = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=3.0)
+    r2b = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=3.0)
+    root = tables.nodes.add_row(flags=0, time=5.0)
+
+    for left, right, parent in (
+        (0.0, 100.0, r1a),
+        (100.0, 200.0, r1b),
+        (200.0, 300.0, r_unpaired),
+        (300.0, 400.0, r2a),
+        (400.0, 500.0, r2b),
+    ):
+        tables.edges.add_row(left, right, parent, s0)
+        tables.edges.add_row(left, right, root, parent)
+    tables.sort()
+    ts = tables.tree_sequence()
+
+    summary = summarize_recombination_events(ts)
+    assert summary["n_events"] == 2
+    assert summary["n_recomb_nodes"] == 5
+    assert summary["paired_recomb_node_ids"] == sorted([r1a, r1b, r2a, r2b])
+    assert summary["unpaired_recomb_node_ids"] == [r_unpaired]
+    assert summary["children_with_unpaired_recomb_parents"] == [
+        {"child": s0, "parents": [r_unpaired]}
+    ]
+
+    # BoundarySCAR with boundaries [100, 200, 300, 400]:
+    # [0, 1): s0 carries [0, 500) -> 4 boundaries -> 4.0
+    # [1, 2): s0 carries [200, 500) -> 2 boundaries (300, 400) -> 2.0; r1a, r1b -> 0
+    # [2, 3): r_unpaired takes [200, 300) without counting an event;
+    #         s0 carries [300, 500) -> 1 boundary (400) -> 1.0
+    # [3, 5): all 5 parents carry single segments -> 0 boundaries
+    # Total exposure = 7.0, observed_recombination_events = 2.
+    bscar = BoundarySCAR(0.1, [[0]], 1.0, 500, [100, 200, 300, 400], bounds=(0.0, 10.0))
+    mle = bscar.opt_MLE(ts)
+    assert bscar.last_likelihood_diagnostics["status"] == "finite"
+    assert bscar.last_likelihood_diagnostics["observed_recombination_events"] == 2
+    assert bscar.last_likelihood_diagnostics["recomb_exposure"] == pytest.approx(7.0, rel=1e-12)
+    assert mle == pytest.approx(2.0 / 7.0, rel=1e-12)
+
+    scar = SCAR(1e-3, [[0]], 1.0, 500, bounds=(0.0, 10.0))
+    scar_mle = scar.opt_MLE(ts)
+    assert scar.last_likelihood_diagnostics["status"] == "finite"
+    assert scar.last_likelihood_diagnostics["observed_recombination_events"] == 2
+    assert scar_mle == pytest.approx(2.0 / scar.last_likelihood_diagnostics["recomb_exposure"], rel=1e-12)
+
+
+def test_stacked_espalier_multi_segment_arg_agrees_between_summary_and_scar():
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D", "E"])
+    t0 = _tree("(((A:1.0,B:1.0):1.0,C:2.0):1.0,(D:1.5,E:1.5):1.5);", ns)
+    t1 = _tree("((B:2.0,(A:1.0,C:1.0):1.0):1.0,(D:1.5,E:1.5):1.5);", ns)
+    t2 = _tree("((B:2.0,(A:1.0,C:1.0):1.0):1.0,(D:1.5,E:1.5):1.5);", ns)
+    t3 = _tree("((B:2.0,C:2.0):1.0,((A:0.8,D:0.8):0.7,E:1.5):1.5);", ns)
+
+    path = reconcile_linked_heights([t0, t1, t2, t3], tree_units="dated")
+    path = _jitter_coal_times(path, tree_units="dated")
+    path, _ = add_path_rec_nodes(path, rng=np.random.default_rng(7), tree_units="dated")
+    ts = ModernDendro2TSConverter.convert(
+        path, [(0, 100), (100, 200), (200, 300), (300, 400)], tree_units="dated"
+    )
+
+    summary = summarize_recombination_events(ts)
+    assert summary["n_events"] == 2
+    assert summary["unpaired_recomb_node_ids"] == []
+
+    scar = SCAR(1e-3, [[0]], 1.0, 400, bounds=(0.0, 10.0))
+    scar_mle = scar.opt_MLE(ts)
+    assert scar.last_likelihood_diagnostics["status"] == "finite"
+    assert scar.last_likelihood_diagnostics["observed_recombination_events"] == 2
+    assert scar_mle > 0.0
+
+    bscar = BoundarySCAR(0.1, [[0]], 1.0, 400, [100, 200, 300], bounds=(0.0, 10.0))
+    bscar_mle = bscar.opt_MLE(ts)
+    assert bscar.last_likelihood_diagnostics["status"] == "finite"
+    assert bscar.last_likelihood_diagnostics["observed_recombination_events"] == 2
+    assert bscar_mle > 0.0
+
+
+def test_simultaneous_two_recomb_pairs_on_same_child_and_multi_pair_twin_repair():
+    tables = tskit.TableCollection(400.0)
+    s0 = tables.nodes.add_row(flags=SAMPLE_FLAG, time=0.0)
+    r1a = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=2.0)
+    r1b = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=2.0)
+    r2a = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=2.0)
+    r2b = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=2.0)
+    root = tables.nodes.add_row(flags=0, time=5.0)
+
+    for left, right, parent in (
+        (0.0, 100.0, r1a),
+        (100.0, 200.0, r1b),
+        (200.0, 300.0, r2a),
+        (300.0, 400.0, r2b),
+    ):
+        tables.edges.add_row(left, right, parent, s0)
+        tables.edges.add_row(left, right, root, parent)
+    tables.sort()
+    ts = tables.tree_sequence()
+
+    summary = summarize_recombination_events(ts)
+    assert summary["n_events"] == 2
+    assert summary["unpaired_recomb_node_ids"] == []
+    assert [ev["parents"] for ev in summary["events"]] == [[r1a, r1b], [r2a, r2b]]
+
+    bscar = BoundarySCAR(0.1, [[0]], 1.0, 400, [100, 200, 300], bounds=(0.0, 10.0))
+    assert bscar.opt_MLE(ts) == pytest.approx(2.0 / (3.0 * 2.0), rel=1e-12)
+    assert bscar.last_likelihood_diagnostics["observed_recombination_events"] == 2
+
+    # Multi-pair twin preservation in Dendro2TSConverter.fix_time_constraints:
+    # Child 0 at t=5.0 has two equal-time recombinant pairs inverted below child 0.
+    node_df = pd.DataFrame(
+        [
+            {"flags": SAMPLE_FLAG, "time": 5.0, "population": -1, "metadata": "T0"},
+            {"flags": RECOMBINANT_FLAG, "time": 1.0, "population": -1, "metadata": None},
+            {"flags": RECOMBINANT_FLAG, "time": 1.0, "population": -1, "metadata": None},
+            {"flags": RECOMBINANT_FLAG, "time": 3.0, "population": -1, "metadata": None},
+            {"flags": RECOMBINANT_FLAG, "time": 3.0, "population": -1, "metadata": None},
+            {"flags": 0, "time": 10.0, "population": -1, "metadata": None},
+        ]
+    )
+    edge_df = pd.DataFrame(
+        [
+            {"left": 0.0, "right": 100.0, "parent": 1, "child": 0},
+            {"left": 100.0, "right": 200.0, "parent": 2, "child": 0},
+            {"left": 200.0, "right": 300.0, "parent": 3, "child": 0},
+            {"left": 300.0, "right": 400.0, "parent": 4, "child": 0},
+            {"left": 0.0, "right": 100.0, "parent": 5, "child": 1},
+            {"left": 100.0, "right": 200.0, "parent": 5, "child": 2},
+            {"left": 200.0, "right": 300.0, "parent": 5, "child": 3},
+            {"left": 300.0, "right": 400.0, "parent": 5, "child": 4},
+        ]
+    )
+    repaired = Dendro2TSConverter.fix_time_constraints(edge_df, node_df, epsilon=1e-3)
+    times = repaired["time"].to_numpy()
+    assert times[1] == times[2] and times[1] > times[0]
+    assert times[3] == times[4] and times[3] > times[0]
+    assert times[5] == pytest.approx(10.0)

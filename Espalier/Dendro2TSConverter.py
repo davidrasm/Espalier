@@ -268,6 +268,22 @@ def _repair_node_times(
             p1, p2 = sorted(rec_parents)
             twin_of[p1] = p2
             twin_of[p2] = p1
+        elif len(rec_parents) > 2:
+            ordered = sorted(rec_parents, key=lambda p: (float(times[p]), p))
+            cluster = [ordered[0]]
+            clusters = []
+            for p in ordered[1:]:
+                if math.isclose(float(times[p]), float(times[cluster[0]]), rel_tol=1e-9, abs_tol=1e-12):
+                    cluster.append(p)
+                else:
+                    clusters.append(cluster)
+                    cluster = [p]
+            clusters.append(cluster)
+            for grp in clusters:
+                if len(grp) == 2:
+                    p1, p2 = sorted(grp)
+                    twin_of[p1] = p2
+                    twin_of[p2] = p1
 
     total_fixes = 0
     iterations_used = 0

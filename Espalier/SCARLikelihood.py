@@ -25,7 +25,7 @@ from Espalier.ARGNodeTypes import (
     get_nodes_flags,
     get_nodes_population,
     get_nodes_time,
-    is_recombinant,
+    pair_recombination_events_from_arrays,
 )
 
 
@@ -191,6 +191,23 @@ class SCAR(object):
         node_flags = np.asarray(get_nodes_flags(ts))
         node_times = np.asarray(get_nodes_time(ts), dtype=float)
         populations = np.asarray(get_nodes_population(ts))
+        parents_arr = np.asarray(get_edges_parent(ts))
+
+        # Pre-pair recombinant events using the same multi-breakpoint equal-time
+        # twin pairing as ARGNodeTypes.summarize_recombination_events so event
+        # counts and per-timestamp lineage splits agree on multi-segment ARGs.
+        recomb_summary = pair_recombination_events_from_arrays(
+            node_flags,
+            node_times,
+            children,
+            parents_arr,
+            lefts,
+            rights,
+        )
+        paired_event_by_parent = {}
+        for ev in recomb_summary["events"]:
+            for p_id in ev["parents"]:
+                paired_event_by_parent[int(p_id)] = ev
 
         # Maximum parent time for each node: a lineage has no ancestral edges
         # (and cannot undergo further coalescent/recombination waiting) once the
@@ -203,6 +220,47 @@ class SCAR(object):
             if use_fast_opportunity:
                 return self._opportunities_from_intervals(intervals_by_child.get(line_id, ()))
             return self._get_line_recomb_opportunities(line_id, children, rights, lefts)
+
+        def get_opp_for_intervals(line_id, intervals):
+            if use_fast_opportunity:
+                return self._opportunities_from_intervals(intervals)
+            if not intervals:
+                return 0
+            rem_lefts = np.array([iv[0] for iv in intervals], dtype=float)
+            rem_rights = np.array([iv[1] for iv in intervals], dtype=float)
+            rem_children = np.full(len(intervals), line_id)
+            return self._get_line_recomb_opportunities(line_id, rem_children, rem_rights, rem_lefts)
+
+        consumed_parents_by_child = {}
+        handled_recomb_nodes = set()
+        visited_nodes = set()
+
+        def remaining_parents(child_id):
+            all_p = parents_by_child.get(child_id)
+            if not all_p:
+                return ()
+            consumed = consumed_parents_by_child.get(child_id)
+            if not consumed:
+                return tuple(all_p)
+            return tuple(p for p in all_p if p not in consumed)
+
+        def remaining_intervals(child_id):
+            rem_p = remaining_parents(child_id)
+            if not rem_p:
+                return ()
+            ivs = []
+            for p in rem_p:
+                ivs.extend(intervals_by_edge.get((child_id, p), ()))
+            return ivs
+
+        def has_unhandled_parents(child_id, current_time):
+            rem_p = remaining_parents(child_id)
+            if not rem_p:
+                return False
+            return any(
+                float(node_times[p]) > current_time or p not in visited_nodes
+                for p in rem_p
+            )
 
         # Active lineage structures
         active_lines = []
@@ -220,6 +278,12 @@ class SCAR(object):
             active_rec_links.append(links_f)
             line_state_probs.append(state_vec)
             total_active_links += links_f
+
+        def update_active_links(pos, new_links_val):
+            nonlocal total_active_links
+            links_f = float(new_links_val)
+            total_active_links += links_f - active_rec_links[pos]
+            active_rec_links[pos] = links_f
 
         def replace_active(pos, new_line_id, new_links_val, new_state_vec):
             nonlocal total_active_links
@@ -258,6 +322,7 @@ class SCAR(object):
 
         for order_idx, raw_idx in enumerate(node_order):
             idx = int(raw_idx)
+            visited_nodes.add(idx)
             event_time = float(node_times[idx])
             if order_idx + 1 < n_nodes:
                 next_time = float(node_times[int(node_order[order_idx + 1])])
@@ -281,7 +346,8 @@ class SCAR(object):
 
             elif event_type == 'coalescent':
                 raw_children = children_by_parent.get(idx)
-                child_indexes = [active_pos[c] for c in raw_children if c in active_pos] if raw_children else []
+                active_children = [c for c in raw_children if c in active_pos] if raw_children else []
+                child_indexes = [active_pos[c] for c in active_children]
 
                 if not child_indexes:
                     event_prob = 1.0
@@ -303,10 +369,23 @@ class SCAR(object):
                         else:
                             parent_probs = coal_probs / lambda_sum if lambda_sum > 0.0 else coal_probs
 
-                    first_pos = child_indexes[0]
-                    replace_active(first_pos, idx, get_line_opp(idx), parent_probs)
-                    if len(child_indexes) > 1:
-                        remove_active_positions(child_indexes[1:])
+                    retired_positions = []
+                    for ch in active_children:
+                        consumed_parents_by_child.setdefault(ch, set()).add(idx)
+                        if has_unhandled_parents(ch, event_time):
+                            update_active_links(
+                                active_pos[ch],
+                                get_opp_for_intervals(ch, remaining_intervals(ch)),
+                            )
+                        else:
+                            retired_positions.append(active_pos[ch])
+
+                    if retired_positions:
+                        replace_active(retired_positions[0], idx, get_line_opp(idx), parent_probs)
+                        if len(retired_positions) > 1:
+                            remove_active_positions(retired_positions[1:])
+                    else:
+                        add_active(idx, get_line_opp(idx), parent_probs)
 
             elif event_type == 'hidden_coalescent':
                 raw_children = children_by_parent.get(idx)
@@ -334,57 +413,138 @@ class SCAR(object):
                     remove_active_positions([c2_pos])
 
             elif event_type == 'recombination':
-                raw_children = children_by_parent.get(idx)
-                child = next(iter(raw_children)) if raw_children and len(raw_children) == 1 else None
+                if idx in handled_recomb_nodes:
+                    event_prob = 1.0
+                elif idx in paired_event_by_parent:
+                    ev = paired_event_by_parent[idx]
+                    p1, p2 = ev["parents"]
+                    c1 = ev["parent_children"][p1]
+                    c2 = ev["parent_children"][p2]
 
-                if child is not None and child in active_pos:
-                    all_parents = parents_by_child.get(child, ())
-                    recomb_parents = sorted(
-                        p for p in all_parents
-                        if is_recombinant(int(node_flags[p]))
-                    )
-                    if len(recomb_parents) >= 2:
-                        child_pos = active_pos[child]
-                        links = active_rec_links[child_pos]
-                        n_splits = len(recomb_parents) - 1
-                        if len(recomb_parents) == 2:
+                    if c1 == c2:
+                        child = c1
+                        if child in active_pos:
+                            child_pos = active_pos[child]
+                            links = active_rec_links[child_pos]
                             effective_links = self._recomb_event_opportunities(
-                                child, recomb_parents[0], recomb_parents[1], links, intervals_by_edge
+                                child, p1, p2, links, intervals_by_edge
                             )
-                        else:
-                            effective_links = links
-                        self.last_likelihood_diagnostics["observed_recombination_events"] += n_splits
-                        if effective_links <= 0:
-                            self.last_likelihood_diagnostics["zero_recomb_opportunity_events"] += n_splits
-                        event_prob = (float(rec_rate) * float(effective_links)) ** n_splits
+                            self.last_likelihood_diagnostics["observed_recombination_events"] += 1
+                            if effective_links <= 0:
+                                self.last_likelihood_diagnostics["zero_recomb_opportunity_events"] += 1
+                            event_prob = float(rec_rate) * float(effective_links)
 
-                        if self.known_ancestral_states:
-                            parent_probs = np.zeros(pops, dtype=float)
-                            parent_probs[0 if event_pop == -1 else event_pop] = 1.0
-                        else:
-                            parent_probs = line_state_probs[child_pos].copy()
+                            if self.known_ancestral_states:
+                                parent_probs = np.zeros(pops, dtype=float)
+                                parent_probs[0 if event_pop == -1 else event_pop] = 1.0
+                            else:
+                                parent_probs = line_state_probs[child_pos].copy()
 
-                        replace_active(
-                            child_pos,
-                            recomb_parents[0],
-                            get_line_opp(recomb_parents[0]),
-                            parent_probs,
-                        )
-                        for extra_parent in recomb_parents[1:]:
-                            add_active(
-                                extra_parent,
-                                get_line_opp(extra_parent),
-                                parent_probs.copy(),
+                            consumed = consumed_parents_by_child.setdefault(child, set())
+                            consumed.add(p1)
+                            consumed.add(p2)
+                            handled_recomb_nodes.add(p1)
+                            handled_recomb_nodes.add(p2)
+                            visited_nodes.add(p1)
+                            visited_nodes.add(p2)
+
+                            if has_unhandled_parents(child, event_time):
+                                update_active_links(
+                                    child_pos,
+                                    get_opp_for_intervals(child, remaining_intervals(child)),
+                                )
+                                add_active(p1, get_line_opp(p1), parent_probs)
+                                add_active(p2, get_line_opp(p2), parent_probs.copy())
+                            else:
+                                replace_active(child_pos, p1, get_line_opp(p1), parent_probs)
+                                add_active(p2, get_line_opp(p2), parent_probs.copy())
+                        else:
+                            event_prob = 1.0
+                    else:
+                        base_child = ev["child"]
+                        c1_active = c1 in active_pos
+                        c2_active = c2 in active_pos
+                        if c1_active and c2_active:
+                            pos1 = active_pos[c1]
+                            pos2 = active_pos[c2]
+                            left_iv = intervals_by_edge.get((c1, p1), ())
+                            right_iv = intervals_by_edge.get((c2, p2), ())
+                            combined_links = get_opp_for_intervals(
+                                base_child, list(left_iv) + list(right_iv)
                             )
-                    elif len(recomb_parents) == 1 and len(all_parents) == 1:
-                        # Unpaired unary recombinant node: advance lineage cleanly
-                        # without counting an event so the child does not linger forever.
+                            pair_edge_intervals = {
+                                (base_child, p1): left_iv,
+                                (base_child, p2): right_iv,
+                            }
+                            effective_links = self._recomb_event_opportunities(
+                                base_child, p1, p2, combined_links, pair_edge_intervals
+                            )
+                            self.last_likelihood_diagnostics["observed_recombination_events"] += 1
+                            if effective_links <= 0:
+                                self.last_likelihood_diagnostics["zero_recomb_opportunity_events"] += 1
+                            event_prob = float(rec_rate) * float(effective_links)
+
+                            if self.known_ancestral_states:
+                                probs1 = np.zeros(pops, dtype=float)
+                                probs1[0 if event_pop == -1 else event_pop] = 1.0
+                                probs2 = probs1.copy()
+                            else:
+                                probs1 = line_state_probs[pos1].copy()
+                                probs2 = line_state_probs[pos2].copy()
+
+                            consumed_parents_by_child.setdefault(c1, set()).add(p1)
+                            consumed_parents_by_child.setdefault(c2, set()).add(p2)
+                            handled_recomb_nodes.add(p1)
+                            handled_recomb_nodes.add(p2)
+                            visited_nodes.add(p1)
+                            visited_nodes.add(p2)
+
+                            for ch, par, probs in ((c1, p1, probs1), (c2, p2, probs2)):
+                                ch_pos = active_pos[ch]
+                                if has_unhandled_parents(ch, event_time):
+                                    update_active_links(
+                                        ch_pos,
+                                        get_opp_for_intervals(ch, remaining_intervals(ch)),
+                                    )
+                                    add_active(par, get_line_opp(par), probs)
+                                else:
+                                    replace_active(ch_pos, par, get_line_opp(par), probs)
+                        elif c1_active or c2_active:
+                            ch, par = (c1, p1) if c1_active else (c2, p2)
+                            ch_pos = active_pos[ch]
+                            probs = line_state_probs[ch_pos].copy()
+                            consumed_parents_by_child.setdefault(ch, set()).add(par)
+                            handled_recomb_nodes.add(par)
+                            visited_nodes.add(par)
+                            if has_unhandled_parents(ch, event_time):
+                                update_active_links(
+                                    ch_pos,
+                                    get_opp_for_intervals(ch, remaining_intervals(ch)),
+                                )
+                                add_active(par, get_line_opp(par), probs)
+                            else:
+                                replace_active(ch_pos, par, get_line_opp(par), probs)
+                            event_prob = 1.0
+                        else:
+                            event_prob = 1.0
+                else:
+                    # Unpaired unary recombinant node: advance its edge cleanly without
+                    # counting an event while preserving child if future parents remain.
+                    raw_children = children_by_parent.get(idx)
+                    child = next(iter(raw_children)) if raw_children and len(raw_children) == 1 else None
+                    if child is not None and child in active_pos:
                         child_pos = active_pos[child]
                         parent_probs = line_state_probs[child_pos].copy()
-                        replace_active(child_pos, idx, get_line_opp(idx), parent_probs)
-                        event_prob = 1.0
-                    else:
-                        event_prob = 1.0
+                        consumed_parents_by_child.setdefault(child, set()).add(idx)
+                        if has_unhandled_parents(child, event_time):
+                            update_active_links(
+                                child_pos,
+                                get_opp_for_intervals(child, remaining_intervals(child)),
+                            )
+                            add_active(idx, get_line_opp(idx), parent_probs)
+                        else:
+                            replace_active(child_pos, idx, get_line_opp(idx), parent_probs)
+                    event_prob = 1.0
 
             elif event_type == 'migration':
                 raw_children = children_by_parent.get(idx)
@@ -416,6 +576,7 @@ class SCAR(object):
                 expired_positions = [
                     pos for pos, line_id in enumerate(active_lines)
                     if max_parent_time.get(line_id, event_time) <= event_time
+                    and not has_unhandled_parents(line_id, event_time)
                 ]
                 if expired_positions:
                     remove_active_positions(expired_positions)
