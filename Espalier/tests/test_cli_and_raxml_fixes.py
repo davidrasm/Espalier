@@ -1,0 +1,981 @@
+"""Tests for RAxMLRunner, SPRTester, espalier CLI, run_arg_analysis CLI, and packaging fixes."""
+
+import concurrent.futures
+import json
+import logging
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import click
+from click.testing import CliRunner
+import dendropy
+import numpy as np
+import pytest
+import tskit
+
+from Espalier import MAF
+from Espalier import RAxML as RAxMLModule
+from Espalier import SPRTester as SPRTesterModule
+from Espalier import espalier as espalier_cli
+from Espalier.RAxML import RAxMLRunner
+from Espalier.Reconciler import ReconciledTree
+from Espalier.SPRTester import SPRTester
+from Espalier.tests.conftest import REPO_ROOT, has_raxml
+import scripts.run_arg_analysis as RunArgAnalysis
+
+
+def _tree(newick, namespace=None):
+    ns = namespace if namespace is not None else dendropy.TaxonNamespace()
+    return dendropy.Tree.get(
+        data=newick,
+        schema="newick",
+        rooting="force-rooted",
+        taxon_namespace=ns,
+        preserve_underscores=True,
+    )
+
+
+def _write_synthetic_two_segment_dataset(base_dir: Path, dated: bool = False):
+    """Create a small, fast 6-taxon 2-segment dataset with one clear SPR discordance."""
+    aln_dir = base_dir / "alignments"
+    tree_dir = base_dir / "trees"
+    aln_dir.mkdir(parents=True, exist_ok=True)
+    tree_dir.mkdir(parents=True, exist_ok=True)
+
+    backbone = "ACGT" * 15  # 60 bp shared conserved backbone
+    seg1_fasta = aln_dir / "seg1.fasta"
+    seg2_fasta = aln_dir / "seg2.fasta"
+
+    # Segment 1 groups (A, B, F) vs (C, D, E); segment 2 moves F to sister of (D, E).
+    seg1_fasta.write_text(
+        f">tax_A\n{'A' * 20 + 'C' * 10 + backbone}\n"
+        f">tax_B\n{'A' * 20 + 'C' * 10 + backbone}\n"
+        f">tax_F\n{'A' * 20 + 'G' * 10 + backbone}\n"
+        f">tax_C\n{'T' * 20 + 'G' * 10 + backbone}\n"
+        f">tax_D\n{'T' * 20 + 'T' * 10 + backbone}\n"
+        f">tax_E\n{'T' * 20 + 'T' * 10 + backbone}\n"
+    )
+    seg2_fasta.write_text(
+        f">tax_A\n{'A' * 20 + 'C' * 10 + backbone}\n"
+        f">tax_B\n{'A' * 20 + 'C' * 10 + backbone}\n"
+        f">tax_C\n{'T' * 20 + 'G' * 10 + backbone}\n"
+        f">tax_D\n{'T' * 20 + 'T' * 10 + backbone}\n"
+        f">tax_E\n{'T' * 20 + 'T' * 10 + backbone}\n"
+        f">tax_F\n{'T' * 20 + 'T' * 10 + backbone}\n"
+    )
+
+    if dated:
+        # Heterochronous dated trees in years (root at 10.0 years before most recent tip):
+        # tax_A, tax_B at age 0.0; tax_F at age 2.0; tax_C at age 4.0; tax_D, tax_E at age 1.0.
+        t1 = "(((tax_A:3.0,tax_B:3.0):3.0,tax_F:4.0):4.0,(tax_C:3.0,(tax_D:4.0,tax_E:4.0):2.0):3.0);\n"
+        t2 = "((tax_A:3.0,tax_B:3.0):7.0,(tax_C:3.0,((tax_D:4.0,tax_E:4.0):1.0,tax_F:4.0):1.0):3.0);\n"
+    else:
+        t1 = "(((tax_A:0.05,tax_B:0.05):0.05,tax_F:0.10):0.05,(tax_C:0.10,(tax_D:0.05,tax_E:0.05):0.05):0.05);\n"
+        t2 = "((tax_A:0.05,tax_B:0.05):0.10,(tax_C:0.10,((tax_D:0.05,tax_E:0.05):0.05,tax_F:0.10):0.05):0.05);\n"
+
+    (tree_dir / "seg1.tre").write_text(t1)
+    (tree_dir / "seg2.tre").write_text(t2)
+    return aln_dir, tree_dir
+
+
+# ---------------------------------------------------------------------------
+# 1. Espalier CLI (Espalier/espalier.py) tests
+# ---------------------------------------------------------------------------
+
+
+def test_cli_maf_and_spr_preserve_underscores(tmp_path):
+    t1 = tmp_path / "t1.tre"
+    t2 = tmp_path / "t2.tre"
+    t1.write_text("(((sample_A_1:0.1,sample_B_2:0.1):0.1,sample_F_6:0.2):0.1,(sample_C_3:0.2,(sample_D_4:0.1,sample_E_5:0.1):0.1):0.1);\n")
+    t2.write_text("((sample_A_1:0.1,sample_B_2:0.1):0.2,(sample_C_3:0.2,((sample_D_4:0.1,sample_E_5:0.1):0.1,sample_F_6:0.2):0.1):0.1);\n")
+
+    runner = CliRunner()
+
+    maf_out = tmp_path / "maf_out.tre"
+    maf_res = runner.invoke(espalier_cli.main, ["maf", str(t1), str(t2), str(maf_out)])
+    assert maf_res.exit_code == 0, maf_res.output
+    maf_text = maf_out.read_text()
+    for label in ("sample_A_1", "sample_B_2", "sample_C_3", "sample_D_4", "sample_E_5", "sample_F_6"):
+        assert label in maf_text
+        assert label.replace("_", " ") not in maf_text
+
+    spr_res = runner.invoke(espalier_cli.main, ["spr", str(t1), str(t2)])
+    assert spr_res.exit_code == 0, spr_res.output
+    assert "SPR distance = 1" in spr_res.output
+
+
+def test_cli_reconcile_exposes_beam_options_and_cleans_default_temp_dir(tmp_path, monkeypatch):
+    t1 = tmp_path / "t1.tre"
+    t2 = tmp_path / "t2.tre"
+    seq = tmp_path / "seqs.fasta"
+    t1.write_text("((sample_A:0.1,sample_B:0.1):0.1,(sample_C:0.1,sample_D:0.1):0.1);\n")
+    t2.write_text("((sample_A:0.1,sample_C:0.1):0.1,(sample_B:0.1,sample_D:0.1):0.1);\n")
+    seq.write_text(">sample_A\nAAAA\n>sample_B\nAAAA\n>sample_C\nTTTT\n>sample_D\nTTTT\n")
+
+    # Verify default temp_dir option is NOT evaluated at import time.
+    temp_param = next(p for p in espalier_cli.reconcile.params if p.name == "temp_dir")
+    assert temp_param.default is None
+
+    runner = CliRunner()
+    help_res = runner.invoke(espalier_cli.main, ["reconcile", "--help"])
+    assert help_res.exit_code == 0
+    assert "--beam-mode" in help_res.output
+    assert "--min-alt-logl-gain" in help_res.output
+
+    captured = {}
+
+    class _FakeReconciler:
+        def __init__(self, raxml, **kwargs):
+            captured["raxml_temp_dir"] = raxml.temp_dir
+            captured["kwargs"] = kwargs
+
+        def __call__(self, tree1, tree2, forest, seq_file):
+            captured["temp_exists_during_call"] = os.path.isdir(captured["kwargs"]["temp_dir"])
+            return [
+                ReconciledTree(tree=tree1, like=-50.0),
+                ReconciledTree(tree=tree2, like=-40.0),
+            ]
+
+    monkeypatch.setattr(espalier_cli, "Reconciler", _FakeReconciler)
+
+    out_file = tmp_path / "reconciled.tre"
+    res = runner.invoke(
+        espalier_cli.main,
+        [
+            "reconcile",
+            str(t1),
+            str(t2),
+            str(seq),
+            str(out_file),
+            "--best",
+            "--beam-mode",
+            "pareto",
+            "--min-alt-logl-gain",
+            "2.5",
+            "--beam_width",
+            "64",
+            "--max_search_nodes",
+            "500",
+            "--tree_units",
+            "dated",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured["kwargs"]["beam_mode"] == "pareto"
+    assert captured["kwargs"]["min_alt_logl_gain"] == pytest.approx(2.5)
+    assert captured["kwargs"]["beam_width"] == 64
+    assert captured["kwargs"]["max_search_nodes"] == 500
+    assert captured["kwargs"]["tree_units"] == "dated"
+    assert captured["temp_exists_during_call"] is True
+
+    used_temp = captured["kwargs"]["temp_dir"]
+    assert ":" not in os.path.basename(used_temp)
+    assert not os.path.exists(used_temp), "Default temp_dir should be cleaned up after reconcile()"
+
+    out_text = out_file.read_text()
+    assert "sample_A" in out_text
+    assert "sample A" not in out_text
+
+    # Explicit --temp_dir must NOT be deleted.
+    explicit_temp = tmp_path / "user_temp"
+    res2 = runner.invoke(
+        espalier_cli.main,
+        ["reconcile", str(t1), str(t2), str(seq), "--temp_dir", str(explicit_temp)],
+    )
+    assert res2.exit_code == 0, res2.output
+    assert explicit_temp.is_dir()
+
+
+def test_cli_reconcile_empty_result_exits_cleanly_and_cleans_temp_dir(tmp_path, monkeypatch):
+    t1 = tmp_path / "t1.tre"
+    t2 = tmp_path / "t2.tre"
+    seq = tmp_path / "seqs.fasta"
+    t1.write_text("((A:0.1,B:0.1):0.1,(C:0.1,D:0.1):0.1);\n")
+    t2.write_text("((A:0.1,C:0.1):0.1,(B:0.1,D:0.1):0.1);\n")
+    seq.write_text(">A\nAAAA\n>B\nAAAA\n>C\nTTTT\n>D\nTTTT\n")
+
+    seen = {}
+
+    class _EmptyReconciler:
+        def __init__(self, raxml, **kwargs):
+            seen["temp_dir"] = kwargs["temp_dir"]
+
+        def __call__(self, tree1, tree2, forest, seq_file):
+            return []
+
+    monkeypatch.setattr(espalier_cli, "Reconciler", _EmptyReconciler)
+
+    runner = CliRunner()
+    res = runner.invoke(espalier_cli.main, ["reconcile", str(t1), str(t2), str(seq), "--best"])
+    assert res.exit_code != 0
+    assert "No reconciled trees were produced" in res.output
+    assert "IndexError" not in res.output
+    assert not os.path.exists(seen["temp_dir"])
+
+
+# ---------------------------------------------------------------------------
+# 2. RAxML.py tests
+# ---------------------------------------------------------------------------
+
+
+def test_raxml_preserves_monkeypatch_sentinels_and_default_precision():
+    assert RAxMLModule._ORIG_GET_SITE_LIKELIHOODS is RAxMLRunner.get_site_likelihoods
+    assert RAxMLModule._ORIG_GET_TREE_LIKELIHOOD is RAxMLRunner.get_tree_likelihood
+    runner = RAxMLRunner()
+    assert runner.precision == 6
+
+
+@pytest.mark.requires_raxml
+@pytest.mark.skipif(not has_raxml(), reason="raxml-ng is required")
+def test_raxml_handles_spaces_and_parentheses_in_paths(tmp_path):
+    weird_dir = tmp_path / "run (alpha 1) with spaces"
+    weird_dir.mkdir()
+    temp_dir = weird_dir / "temp (work) dir"
+
+    aln = weird_dir / "my (test) alignment.fasta"
+    aln.write_text(
+        ">tax_A\n" + "ACGT" * 20 + "AAAA" * 5 + "\n"
+        ">tax_B\n" + "ACGT" * 20 + "AAAA" * 5 + "\n"
+        ">tax_C\n" + "ACGT" * 20 + "TTTT" * 5 + "\n"
+        ">tax_D\n" + "ACGT" * 20 + "TTTT" * 5 + "\n"
+    )
+    tre = weird_dir / "my (input) tree.tre"
+    tre.write_text("((tax_A:0.05,tax_B:0.05):0.05,(tax_C:0.05,tax_D:0.05):0.05);\n")
+
+    runner = RAxMLRunner(temp_dir=str(temp_dir), model="JC")
+
+    logl = runner.get_tree_likelihood(str(tre), str(aln))
+    assert np.isfinite(logl) and logl < 0.0
+
+    sites = runner.get_site_likelihoods(str(tre), str(aln))
+    assert sites.shape == (100,)
+    assert logl == pytest.approx(float(np.sum(sites)), abs=0.01)
+
+    best_model = runner.get_best_model(str(tre), str(aln))
+    assert best_model.startswith("GTR{")
+
+    out_tre = weird_dir / "out (searched) tree.tre"
+    runner.get_raxml_tree(str(aln), str(out_tre), root=True)
+    assert out_tre.exists()
+    parsed = dendropy.Tree.get(path=str(out_tre), schema="newick", preserve_underscores=True)
+    assert {lf.taxon.label for lf in parsed.leaf_node_iter()} == {"tax_A", "tax_B", "tax_C", "tax_D"}
+
+    # All per-call TemporaryDirectory workspaces should be cleaned up automatically.
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_raxml_errors_raise_runtime_error_not_system_exit(tmp_path):
+    fail_exe = tmp_path / "fail_tool.sh"
+    fail_exe.write_text("#!/bin/sh\necho 'simulated tool failure' >&2\nexit 2\n")
+    fail_exe.chmod(fail_exe.stat().st_mode | stat.S_IXUSR)
+
+    aln = tmp_path / "aln.fasta"
+    aln.write_text(">A\nACGT\n>B\nACGT\n>C\nTGCA\n>D\nTGCA\n")
+    tre = tmp_path / "t.tre"
+    tre.write_text("((A:0.1,B:0.1):0.1,(C:0.1,D:0.1):0.1);\n")
+
+    runner = RAxMLRunner(raxml_path=str(fail_exe), lsd_path=str(fail_exe), temp_dir=str(tmp_path / "work"))
+
+    with pytest.raises(RuntimeError, match="simulated tool failure"):
+        runner.get_tree_likelihood(str(tre), str(aln))
+
+    with pytest.raises(RuntimeError, match="simulated tool failure"):
+        runner.get_best_model(str(tre), str(aln))
+
+    with pytest.raises(RuntimeError, match="simulated tool failure"):
+        runner.get_raxml_tree(str(aln), str(tmp_path / "out.tre"))
+
+    with pytest.raises(RuntimeError, match="simulated tool failure"):
+        runner.get_site_likelihoods(str(tre), str(aln))
+
+    missing_runner = RAxMLRunner(
+        raxml_path=str(tmp_path / "definitely_missing_binary"),
+        temp_dir=str(tmp_path / "work2"),
+    )
+    with pytest.raises(RuntimeError):
+        missing_runner.get_tree_likelihood(str(tre), str(aln))
+
+
+@pytest.mark.requires_raxml
+@pytest.mark.skipif(not has_raxml(), reason="raxml-ng is required")
+def test_raxml_concurrent_calls_use_isolated_temp_dirs(tmp_path):
+    aln = tmp_path / "aln.fasta"
+    aln.write_text(
+        ">tax_A\n" + "ACGT" * 20 + "AAAA" * 5 + "\n"
+        ">tax_B\n" + "ACGT" * 20 + "AAAA" * 5 + "\n"
+        ">tax_C\n" + "ACGT" * 20 + "TTTT" * 5 + "\n"
+        ">tax_D\n" + "ACGT" * 20 + "TTTT" * 5 + "\n"
+    )
+    tre = tmp_path / "tree.tre"
+    # Negative branch forces _sanitize_tree_file path in every thread.
+    tre.write_text("((tax_A:-0.01,tax_B:0.05):0.05,(tax_C:0.05,tax_D:0.05):0.05);\n")
+
+    shared_temp = tmp_path / "shared_temp"
+    runner = RAxMLRunner(temp_dir=str(shared_temp), model="JC")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(runner.get_tree_likelihood, str(tre), str(aln)) for _ in range(6)]
+        values = [f.result() for f in futures]
+
+    assert len(values) == 6
+    assert all(np.isfinite(v) for v in values)
+    assert all(v == pytest.approx(values[0], abs=1e-6) for v in values)
+    assert list(shared_temp.iterdir()) == []
+
+
+@pytest.mark.parametrize("lsd_format", ["newick", "nexus"])
+def test_raxml_get_dated_raxml_tree_delegates_and_cleans_up(tmp_path, monkeypatch, lsd_format):
+    # Create a tiny fake LSD script writing either .date.newick or .date.nexus.
+    fake_lsd = tmp_path / "fake (lsd).sh"
+    if lsd_format == "newick":
+        fake_lsd.write_text(
+            "#!/bin/sh\n"
+            "prefix=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  if [ \"$1\" = '-o' ]; then prefix=\"$2\"; shift 2; else shift; fi\n"
+            "done\n"
+            "printf '((A:1.0,B:1.0):2.0,(C:1.5,D:1.5):1.5);\\n' > \"${prefix}.date.newick\"\n"
+            "printf 'lsd log\\n' > \"${prefix}\"\n"
+        )
+    else:
+        fake_lsd.write_text(
+            "#!/bin/sh\n"
+            "prefix=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  if [ \"$1\" = '-o' ]; then prefix=\"$2\"; shift 2; else shift; fi\n"
+            "done\n"
+            "printf '#NEXUS\\nbegin trees;\\n  tree 1 = ((A:1.0[&date=2020],B:1.0):2.0,(C:1.5,D:1.5):1.5);\\nend;\\n' > \"${prefix}.date.nexus\"\n"
+        )
+    fake_lsd.chmod(fake_lsd.stat().st_mode | stat.S_IXUSR)
+
+    work_dir = tmp_path / "work (dated)"
+    runner = RAxMLRunner(lsd_path=str(fake_lsd), temp_dir=str(work_dir))
+
+    delegated = {}
+
+    def _fake_get_raxml_tree(seq_file, tree_file, dirty=True, parse_model=True, root=True, outgroup_taxon=None):
+        delegated["called"] = (seq_file, tree_file, dirty, parse_model, root, outgroup_taxon)
+        Path(tree_file).write_text("((A:0.1,B:0.1):0.1,(C:0.1,D:0.1):0.1);\n")
+
+    monkeypatch.setattr(runner, "get_raxml_tree", _fake_get_raxml_tree)
+
+    out_tree = tmp_path / "dated (out).tre"
+    dates_file = tmp_path / "tip (dates).txt"
+    rate_file = tmp_path / "clock (rate).txt"
+    dates_file.write_text("4\nA 2020\nB 2020\nC 2020\nD 2020\n")
+    rate_file.write_text("0.001\n")
+
+    runner.get_dated_raxml_tree(
+        str(tmp_path / "seqs.fasta"),
+        str(out_tree),
+        str(dates_file),
+        str(rate_file),
+        dirty=False,
+        parse_model=False,
+        root=True,
+    )
+
+    assert delegated["called"][2:5] == (False, False, True)
+    dated_text = out_tree.read_text().strip()
+    assert dated_text == "((A:1.0,B:1.0):2.0,(C:1.5,D:1.5):1.5);"
+    assert "[&" not in dated_text
+    assert list(work_dir.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 3. SPRTester.py tests
+# ---------------------------------------------------------------------------
+
+
+def test_spr_tester_passes_correct_guide_tree_and_tree_units_on_swap(tmp_path, monkeypatch, capsys):
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D", "E", "F"])
+    # Single SPR moving F from sister of (A,B) to sister of (D,E), with distinct non-ultrametric lengths.
+    ref_tree = _tree("(((A:0.01,B:0.01):0.02,F:0.03):0.04,(C:0.05,(D:0.01,E:0.01):0.02):0.04);", ns)
+    alt_tree = _tree("((A:0.01,B:0.01):0.06,(C:0.05,((D:0.01,E:0.01):0.03,F:0.09):0.02):0.04);", ns)
+    maf = MAF.get_maf_4cut(ref_tree, alt_tree)
+    assert len(maf) == 2
+
+    orig_attach = SPRTesterModule.attach_subtree
+    attach_calls = []
+
+    def _spy_attach(rec_tree, sub_tree, attachment_tree, attachment_edge, midpoint=False, tree_units="substitutions"):
+        attach_calls.append((attachment_tree, tree_units))
+        return orig_attach(
+            rec_tree,
+            sub_tree,
+            attachment_tree,
+            attachment_edge,
+            midpoint=midpoint,
+            tree_units=tree_units,
+        )
+
+    monkeypatch.setattr(SPRTesterModule, "attach_subtree", _spy_attach)
+
+    seen_tree_paths = []
+    seen_star_trees = {}
+
+    class _FakeRAxML:
+        def get_tree_likelihood(self, tree_file, seq_file, opt_model=False, opt_branches=False):
+            seen_tree_paths.append(tree_file)
+            if "T1_star" in os.path.basename(tree_file):
+                seen_star_trees["T1_star"] = dendropy.Tree.get(
+                    path=tree_file, schema="newick", rooting="force-rooted", preserve_underscores=True
+                )
+                return -120.0
+            if "T2_star" in os.path.basename(tree_file):
+                seen_star_trees["T2_star"] = dendropy.Tree.get(
+                    path=tree_file, schema="newick", rooting="force-rooted", preserve_underscores=True
+                )
+                return -118.0
+            return -100.0
+
+    # Nonexistent directory WITHOUT trailing slash verifies os.path.join + os.makedirs.
+    temp_dir = tmp_path / "spr_temp_no_slash"
+    tester = SPRTester(_FakeRAxML(), temp_dir=str(temp_dir), tree_units="substitutions")
+    df = tester(ref_tree, "ref.fasta", alt_tree, "alt.fasta", maf)
+
+    # On U_idx == V_idx: first call builds R_ref (guided by alt_tree), second builds R_alt (guided by ref_tree).
+    assert len(attach_calls) == 2
+    assert attach_calls[0] == (alt_tree, "substitutions")
+    assert attach_calls[1] == (ref_tree, "substitutions")
+
+    # Verify branch length of F in T1* (R_ref) came from alt_tree (0.09), not ref_tree (0.03),
+    # and in T2* (R_alt) came from ref_tree (0.03), not alt_tree (0.09).
+    f_in_t1_star = seen_star_trees["T1_star"].find_node_with_taxon_label("F").edge.length
+    f_in_t2_star = seen_star_trees["T2_star"].find_node_with_taxon_label("F").edge.length
+    assert f_in_t1_star == pytest.approx(0.09, abs=1e-6)
+    assert f_in_t2_star == pytest.approx(0.03, abs=1e-6)
+
+    # All temp tree files were created strictly inside temp_dir and cleaned up afterward.
+    assert temp_dir.is_dir()
+    for p in seen_tree_paths:
+        assert Path(p).is_relative_to(temp_dir)
+    assert list(temp_dir.iterdir()) == []
+    assert not (tmp_path / "spr_temp_no_slashtemp_T1.tre").exists()
+
+    # No stray debug print(subtree_str) to stdout.
+    assert capsys.readouterr().out == ""
+    assert len(df) == 1
+    assert df.loc[0, "lambda"] > 0
+
+
+def test_spr_tester_multi_spr_preserves_native_and_swapped_guide_trees(tmp_path, monkeypatch):
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D", "E", "F", "G"])
+    # Two SPR moves between ref_tree and alt_tree -> MAF has 3 components.
+    ref_tree = _tree("(((A:1,B:1):1,F:2):2,((C:1,G:1):2,(D:1,E:1):2):1);", ns)
+    alt_tree = _tree("(((A:1,G:1):1,B:2):2,(C:3,((D:1,E:1):1,F:2):1):1);", ns)
+    maf = MAF.get_maf_4cut(ref_tree, alt_tree)
+    assert len(maf) >= 3
+
+    orig_attach = SPRTesterModule.attach_subtree
+    records = []
+
+    def _spy_attach(rec_tree, sub_tree, attachment_tree, attachment_edge, midpoint=False, tree_units="substitutions"):
+        records.append((attachment_tree is ref_tree, attachment_tree is alt_tree, tree_units))
+        return orig_attach(
+            rec_tree,
+            sub_tree,
+            attachment_tree,
+            attachment_edge,
+            midpoint=midpoint,
+            tree_units=tree_units,
+        )
+
+    monkeypatch.setattr(SPRTesterModule, "attach_subtree", _spy_attach)
+
+    class _FakeRAxML:
+        def get_tree_likelihood(self, tree_file, seq_file, opt_model=False, opt_branches=False):
+            return -50.0
+
+    tester = SPRTester(_FakeRAxML(), temp_dir=str(tmp_path / "dated_spr"), tree_units="dated")
+    df = tester(ref_tree, "r.fa", alt_tree, "a.fa", maf)
+    n_spr = len(maf) - 1
+    assert len(df) == n_spr
+
+    # For each V_idx (0..n_spr-1) and each U_idx (0..n_spr-1), two attach_subtree calls occur:
+    # swapped when U_idx == V_idx: (alt, ref); native when U_idx != V_idx: (ref, alt).
+    idx = 0
+    for v in range(n_spr):
+        for u in range(n_spr):
+            r_ref_call = records[idx]
+            r_alt_call = records[idx + 1]
+            idx += 2
+            if u == v:
+                assert r_ref_call == (False, True, "dated")
+                assert r_alt_call == (True, False, "dated")
+            else:
+                assert r_ref_call == (True, False, "dated")
+                assert r_alt_call == (False, True, "dated")
+
+
+# ---------------------------------------------------------------------------
+# 4. scripts/run_arg_analysis.py tests (recombination mode, EM failure, hygiene)
+# ---------------------------------------------------------------------------
+
+
+def test_run_arg_analysis_recombination_rate_annualization_helpers():
+    # Recombination mode never applies flu's 3-day generation-time annualization.
+    assert RunArgAnalysis.annualize_recombination_rate(1e-4, "generations") is None
+    assert RunArgAnalysis.annualize_recombination_rate(1e-4, "substitutions") is None
+    assert RunArgAnalysis.annualize_recombination_rate(1e-4, "substitutions", clock_rate=0.005) == pytest.approx(5e-7)
+    assert RunArgAnalysis.annualize_recombination_rate(1e-4, "dated") == pytest.approx(1e-4)
+    assert RunArgAnalysis.annualize_recombination_rate(None, "dated") is None
+
+    # Consistent segment name extraction across .fasta, .aln, .fa, .fasta.aln, _aligned_common.
+    assert RunArgAnalysis._segment_names_from_files(
+        [
+            "/a/HA-swine.fasta.aln",
+            "/a/NA_aligned_common.fasta",
+            "/a/PB1.aln",
+            "/a/PB2.fa",
+            "/a/my.fa_gene.fasta",
+        ]
+    ) == ["HA-swine", "NA", "PB1", "PB2", "my.fa_gene"]
+
+
+def test_run_arg_analysis_resolves_cwd_relative_dirs_and_missing_tree_dir(tmp_path, monkeypatch):
+    work_dir = tmp_path / "external_cwd"
+    aln_dir = work_dir / "my_alns"
+    aln_dir.mkdir(parents=True)
+    (aln_dir / "seg1.fasta").write_text(">A\nACGT\n>B\nACGT\n")
+
+    monkeypatch.chdir(work_dir)
+    resolved_aln = RunArgAnalysis._resolve_input_dir("my_alns", str(REPO_ROOT), ("TestFiles", "alignments"))
+    assert Path(resolved_aln).resolve() == aln_dir.resolve()
+
+    # Missing tree dir must not crash _discover_inputs; it should return precomputed_trees=None.
+    missing_trees = work_dir / "no_trees_here"
+    raw_seqs, precomputed = RunArgAnalysis._discover_inputs(resolved_aln, str(missing_trees))
+    assert len(raw_seqs) == 1
+    assert precomputed is None
+
+
+def test_map_recombinations_to_segments_reuses_segment_lengths_without_reparsing():
+    # Nonexistent FASTA paths prove segment_lengths are reused without opening files.
+    boundaries, names = RunArgAnalysis.map_recombinations_to_segments(
+        {"breakpoints": [0.0, 120.0, 300.0]},
+        ["/does/not/exist/seg1.fa", "/does/not/exist/seg2.aln"],
+        segment_lengths=[120, 180],
+    )
+    assert boundaries == [0, 120, 300]
+    assert names == ["seg1", "seg2"]
+
+
+def test_extract_recombination_info_uses_zero_copy_arrays_and_supports_tables_fallback(tmp_path, monkeypatch):
+    tables = tskit.TableCollection(100)
+    s0 = tables.nodes.add_row(flags=tskit.NODE_IS_SAMPLE, time=0.0)
+    r_left = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=1.5)
+    r_right = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=1.5)
+    root = tables.nodes.add_row(flags=0, time=3.0)
+    tables.edges.add_row(0, 50, r_left, s0)
+    tables.edges.add_row(50, 100, r_right, s0)
+    tables.edges.add_row(0, 50, root, r_left)
+    tables.edges.add_row(50, 100, root, r_right)
+    tables.sort()
+    real_ts = tables.tree_sequence()
+    real_summary = RunArgAnalysis.summarize_recombination_events(real_ts)
+
+    class _NoTablesProxy:
+        """Exposes zero-copy arrays directly; raises if .tables is touched."""
+
+        def __init__(self, ts):
+            self._ts = ts
+            self.nodes_time = ts.nodes_time
+            self.nodes_flags = ts.nodes_flags
+            self.edges_parent = ts.edges_parent
+            self.edges_child = ts.edges_child
+            self.edges_left = ts.edges_left
+            self.edges_right = ts.edges_right
+            self.num_trees = ts.num_trees
+
+        @property
+        def tables(self):
+            raise AssertionError("extract_recombination_info should use zero-copy arrays, not ts.tables")
+
+        def breakpoints(self):
+            return self._ts.breakpoints()
+
+        def trees(self):
+            return self._ts.trees()
+
+    monkeypatch.setattr(RunArgAnalysis, "summarize_recombination_events", lambda _ts: real_summary)
+
+    info = RunArgAnalysis.extract_recombination_info(
+        _NoTablesProxy(real_ts),
+        [str(tmp_path / "seg1.fasta")],
+        str(tmp_path),
+    )
+    assert info["n_recomb_events"] == 1
+    assert len(info["recomb_nodes"]) == 2
+    assert info["recomb_nodes"][0]["time"] == pytest.approx(1.5)
+
+    # Also verify fallback when an object only provides ts.tables (no zero-copy attrs).
+    class _TablesOnlyProxy:
+        def __init__(self, ts):
+            self._ts = ts
+            self.tables = ts.tables
+            self.num_trees = ts.num_trees
+
+        def breakpoints(self):
+            return self._ts.breakpoints()
+
+        def trees(self):
+            return self._ts.trees()
+
+    fallback_info = RunArgAnalysis.extract_recombination_info(
+        _TablesOnlyProxy(real_ts),
+        [str(tmp_path / "seg1.fasta")],
+        str(tmp_path),
+    )
+    assert fallback_info["n_recomb_events"] == 1
+    assert fallback_info["recomb_nodes"][0]["time"] == pytest.approx(1.5)
+
+
+@pytest.mark.requires_raxml
+@pytest.mark.skipif(not has_raxml(), reason="raxml-ng is required")
+def test_run_arg_analysis_e2e_recombination_mode_substitutions_and_keep_temp(tmp_path):
+    aln_dir, tree_dir = _write_synthetic_two_segment_dataset(tmp_path / "data_subs", dated=False)
+    script_path = REPO_ROOT / "scripts" / "run_arg_analysis.py"
+
+    out_base = tmp_path / "out_subs"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--alignments", str(aln_dir),
+            "--trees", str(tree_dir),
+            "--output", str(out_base),
+            "--analysis-mode", "recombination",
+            "--tree-time-unit", "substitutions",
+            "--em-iters", "1",
+            "--rec-rate", "1e-3",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
+
+    output_dirs = sorted(out_base.glob("arg_output_*"))
+    assert len(output_dirs) == 1
+    output_dir = output_dirs[0]
+
+    assert (output_dir / "arg_treesequence.trees").exists()
+    assert (output_dir / "recombination_summary.txt").exists()
+    assert (output_dir / "consensus_reference.tre").exists()
+    assert not (output_dir / "temp").exists(), "temp_dir should be cleaned up by default"
+
+    diagnostics = json.loads((output_dir / "em_diagnostics.json").read_text())
+    assert diagnostics["analysis_mode"] == "recombination"
+    assert diagnostics["rate_model_name"] == "uniform_site"
+    assert diagnostics["tree_time_unit"] == "divergence"
+    assert diagnostics["estimated_rate_units"] == "per_site_per_substitution_site"
+    assert diagnostics["estimated_rate_display_units"] == "per site per substitution/site"
+    assert diagnostics["estimated_rate_per_year"] is None
+    assert diagnostics["generation_time_days"] is None
+    assert diagnostics["has_treesequence"] is True
+    assert np.isfinite(diagnostics["estimated_rate"])
+    assert diagnostics["segment_lengths"] == [90, 90]
+
+    # With --keep-temp, the temp directory is preserved.
+    out_keep = tmp_path / "out_keep"
+    completed_keep = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--alignments", str(aln_dir),
+            "--trees", str(tree_dir),
+            "--output", str(out_keep),
+            "--analysis-mode", "recombination",
+            "--tree-time-unit", "substitutions",
+            "--skip-em",
+            "--keep-temp",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert completed_keep.returncode == 0, completed_keep.stderr
+    keep_dir = sorted(out_keep.glob("arg_output_*"))[0]
+    assert (keep_dir / "temp").is_dir()
+
+
+@pytest.mark.requires_raxml
+@pytest.mark.skipif(not has_raxml(), reason="raxml-ng is required")
+def test_run_arg_analysis_e2e_recombination_mode_dated(tmp_path):
+    aln_dir, tree_dir = _write_synthetic_two_segment_dataset(tmp_path / "data_dated", dated=True)
+    script_path = REPO_ROOT / "scripts" / "run_arg_analysis.py"
+
+    out_base = tmp_path / "out_dated"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--alignments", str(aln_dir),
+            "--trees", str(tree_dir),
+            "--output", str(out_base),
+            "--analysis-mode", "recombination",
+            "--tree-time-unit", "dated",
+            "--em-iters", "1",
+            "--rec-rate", "1e-3",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
+
+    output_dir = sorted(out_base.glob("arg_output_*"))[0]
+    assert (output_dir / "arg_treesequence.trees").exists()
+    assert not (output_dir / "temp").exists()
+
+    diagnostics = json.loads((output_dir / "em_diagnostics.json").read_text())
+    assert diagnostics["analysis_mode"] == "recombination"
+    assert diagnostics["rate_model_name"] == "uniform_site"
+    assert diagnostics["tree_time_unit"] == "time"
+    assert diagnostics["estimated_rate_units"] == "per_site_per_year"
+    assert diagnostics["estimated_rate_display_units"] == "per site per year"
+    assert diagnostics["generation_time_days"] is None
+    assert diagnostics["estimated_rate_per_year"] == pytest.approx(diagnostics["estimated_rate"])
+    assert diagnostics["has_treesequence"] is True
+
+    ts = tskit.load(str(output_dir / "arg_treesequence.trees"))
+    sample_times = sorted(round(float(ts.node(u).time), 4) for u in ts.samples())
+    assert sample_times == [0.0, 0.0, 1.0, 1.0, 2.0, 4.0]
+
+
+def test_run_arg_analysis_recombination_generations_does_not_apply_flu_annualization(tmp_path, monkeypatch):
+    aln_dir, tree_dir = _write_synthetic_two_segment_dataset(tmp_path / "data_gen", dated=True)
+    out_base = tmp_path / "out_gen"
+
+    tables = tskit.TableCollection(180)
+    s0 = tables.nodes.add_row(flags=tskit.NODE_IS_SAMPLE, time=0.0)
+    s1 = tables.nodes.add_row(flags=tskit.NODE_IS_SAMPLE, time=0.0)
+    root = tables.nodes.add_row(flags=0, time=10.0)
+    tables.edges.add_row(0, 180, root, s0)
+    tables.edges.add_row(0, 180, root, s1)
+    tables.sort()
+    fake_ts = tables.tree_sequence()
+
+    monkeypatch.setattr(RunArgAnalysis, "reconstruct_arg_basic", lambda *a, **kw: ([], []))
+    monkeypatch.setattr(
+        RunArgAnalysis,
+        "run_em_estimation",
+        lambda *a, **kw: (
+            fake_ts,
+            0.002,
+            0,
+            {
+                "estimate_source": "opt_mle",
+                "estimate_status": "interior",
+                "rate_model_name": "uniform_site",
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_arg_analysis.py",
+            "--alignments", str(aln_dir),
+            "--trees", str(tree_dir),
+            "--output", str(out_base),
+            "--analysis-mode", "recombination",
+            "--tree-time-unit", "generations",
+            "--generation-time-days", "3.0",
+            "--em-iters", "1",
+        ],
+    )
+
+    output_dir = Path(RunArgAnalysis.main())
+    assert not (output_dir / "temp").exists()
+    diagnostics = json.loads((output_dir / "em_diagnostics.json").read_text())
+    assert diagnostics["analysis_mode"] == "recombination"
+    assert diagnostics["estimated_rate"] == pytest.approx(0.002)
+    assert diagnostics["estimated_rate_units"] == "per_site_per_generation"
+    assert diagnostics["estimated_rate_display_units"] == "per site per generation"
+    # Must NOT multiply by 365.25 / 3.0!
+    assert diagnostics["estimated_rate_per_year"] is None
+    assert diagnostics["generation_time_days"] is None
+
+
+def test_run_arg_analysis_ts_none_preserves_em_diagnostics_and_fails_nonzero(tmp_path, monkeypatch):
+    aln_dir, tree_dir = _write_synthetic_two_segment_dataset(tmp_path / "data_ts_none", dated=False)
+    out_base = tmp_path / "out_ts_none"
+
+    extract_called = []
+    monkeypatch.setattr(RunArgAnalysis, "reconstruct_arg_basic", lambda *a, **kw: ([], []))
+    monkeypatch.setattr(
+        RunArgAnalysis,
+        "extract_recombination_info",
+        lambda *a, **kw: extract_called.append(True),
+    )
+    monkeypatch.setattr(
+        RunArgAnalysis,
+        "run_em_estimation",
+        lambda *a, **kw: (
+            None,
+            0.0042,
+            1,
+            {
+                "estimate_source": "fallback_tree_length",
+                "estimate_status": "fallback",
+                "ts_conversion_failures": 5,
+                "rate_model_name": "uniform_site",
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_arg_analysis.py",
+            "--alignments", str(aln_dir),
+            "--trees", str(tree_dir),
+            "--output", str(out_base),
+            "--analysis-mode", "recombination",
+            "--tree-time-unit", "substitutions",
+            "--em-iters", "1",
+        ],
+    )
+
+    with pytest.raises(RunArgAnalysis.EMAnalysisError, match="TreeSequence"):
+        RunArgAnalysis.main()
+
+    assert extract_called == [], "extract_recombination_info must not be called when ts is None"
+    output_dir = sorted(out_base.glob("arg_output_*"))[0]
+    assert not (output_dir / "temp").exists()
+
+    diagnostics = json.loads((output_dir / "em_diagnostics.json").read_text())
+    # Preserves original EM diagnostics without overwriting with AttributeError.
+    assert diagnostics["estimate_source"] == "fallback_tree_length"
+    assert diagnostics["estimate_status"] == "fallback"
+    assert diagnostics["ts_conversion_failures"] == 5
+    assert diagnostics["has_treesequence"] is False
+    assert "AttributeError" not in diagnostics.get("em_error", "")
+    assert "NoneType" not in diagnostics.get("em_error", "")
+
+
+def test_run_arg_analysis_em_exception_logs_traceback_does_not_write_initial_rate_and_exits_nonzero(
+    tmp_path, monkeypatch, caplog
+):
+    aln_dir, tree_dir = _write_synthetic_two_segment_dataset(tmp_path / "data_em_err", dated=False)
+    out_base = tmp_path / "out_em_err"
+
+    def _boom(*a, **kw):
+        raise RuntimeError("synthetic EM failure")
+
+    monkeypatch.setattr(RunArgAnalysis, "reconstruct_arg_basic", lambda *a, **kw: ([], []))
+    monkeypatch.setattr(RunArgAnalysis, "run_em_estimation", _boom)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_arg_analysis.py",
+            "--alignments", str(aln_dir),
+            "--trees", str(tree_dir),
+            "--output", str(out_base),
+            "--analysis-mode", "recombination",
+            "--rec-rate", "0.0077",
+            "--em-iters", "1",
+        ],
+    )
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(RunArgAnalysis.EMAnalysisError, match="synthetic EM failure"):
+            RunArgAnalysis.main()
+
+    assert any("Traceback" in rec.getMessage() or rec.exc_info is not None for rec in caplog.records)
+
+    output_dir = sorted(out_base.glob("arg_output_*"))[0]
+    assert not (output_dir / "temp").exists()
+
+    diagnostics = json.loads((output_dir / "em_diagnostics.json").read_text())
+    assert diagnostics["estimate_source"] == "em_failure"
+    assert diagnostics["estimate_status"] == "failed"
+    assert diagnostics["estimated_rate"] is None
+    assert diagnostics["initial_rate"] == pytest.approx(0.0077)
+    assert "RuntimeError: synthetic EM failure" in diagnostics["em_error"]
+    assert diagnostics["has_treesequence"] is False
+
+
+def test_run_arg_analysis_cli_subprocess_exits_nonzero_on_em_failure(tmp_path):
+    aln_dir, tree_dir = _write_synthetic_two_segment_dataset(tmp_path / "data_cli_fail", dated=False)
+    out_base = tmp_path / "out_cli_fail"
+    script_path = REPO_ROOT / "scripts" / "run_arg_analysis.py"
+
+    # Execute the actual __main__ entrypoint of scripts/run_arg_analysis.py with ARGBuilder.run_EM failing.
+    harness = (
+        "import runpy, sys\n"
+        "from Espalier.ARGBuilder import ARGBuilder\n"
+        "def _noop_reconstruct(self, *a, **kw):\n"
+        "    self.tree_source_path = []\n"
+        "    return []\n"
+        "def _fail_em(self, *a, **kw):\n"
+        "    raise RuntimeError('forced subprocess EM crash')\n"
+        "ARGBuilder.reconstruct_ARG = _noop_reconstruct\n"
+        "ARGBuilder.run_EM = _fail_em\n"
+        "sys.argv = [\n"
+        f"    {str(script_path)!r},\n"
+        f"    '--alignments', {str(aln_dir)!r},\n"
+        f"    '--trees', {str(tree_dir)!r},\n"
+        f"    '--output', {str(out_base)!r},\n"
+        "    '--analysis-mode', 'recombination',\n"
+        "    '--em-iters', '1',\n"
+        "]\n"
+        f"runpy.run_path({str(script_path)!r}, run_name='__main__')\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", harness],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 1
+    assert "Traceback" in completed.stderr
+    assert "forced subprocess EM crash" in completed.stderr
+
+    output_dir = sorted(out_base.glob("arg_output_*"))[0]
+    assert not (output_dir / "temp").exists()
+    diagnostics = json.loads((output_dir / "em_diagnostics.json").read_text())
+    assert diagnostics["estimate_source"] == "em_failure"
+    assert diagnostics["estimated_rate"] is None
+
+
+# ---------------------------------------------------------------------------
+# 5. Packaging & dead-file cleanup verification
+# ---------------------------------------------------------------------------
+
+
+def test_packaging_files_have_realistic_consistent_bounds_and_drop_unused_deps():
+    setup_text = (REPO_ROOT / "setup.py").read_text()
+    req_text = (REPO_ROOT / "requirements.txt").read_text()
+    env_text = (REPO_ROOT / "environment.yml").read_text()
+
+    # Unrealistic bleeding-edge lower bounds must be gone.
+    for bad in ("2.4.6", "3.0.3", "1.0.3", "8.4.1", "1.4.2", "1.87", "1.17.1", "9.0.3"):
+        assert bad not in setup_text
+        assert bad not in req_text
+        assert bad not in env_text
+
+    # Unused packages dropped from environment.yml.
+    assert "spyder" not in env_text
+    assert "seaborn" not in env_text
+
+    # Expected compatible bounds present consistently.
+    for dep in ("numpy>=2.0", "pandas>=2.0", "tskit>=0.6.0", "biopython>=1.85", "scipy>=1.14", "click>=7.1"):
+        assert dep in setup_text
+        assert dep in req_text
+        assert dep in env_text
+
+    # Dead files removed and broken doc links gone from README.
+    assert not (REPO_ROOT / "Espalier" / "viz" / "TreePlotter.py").exists()
+    assert not (REPO_ROOT / "scripts" / "TSPlayground.ipynb").exists()
+    assert not (REPO_ROOT / ".spyproject").exists()
+    readme_text = (REPO_ROOT / "README.md").read_text()
+    assert "docs/raxml_v2_validation_20260914.md" not in readme_text
+    assert "docs/arg_support_benchmark.md" not in readme_text

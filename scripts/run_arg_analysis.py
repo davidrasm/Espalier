@@ -26,6 +26,7 @@ Author: Generated for Espalier analysis
 """
 
 import os
+import shutil
 import sys
 import argparse
 import datetime
@@ -144,12 +145,34 @@ def get_recombination_rate_units(tree_time_unit):
     raise ValueError(f"Unsupported tree time unit '{tree_time_unit}'")
 
 
+class EMAnalysisError(RuntimeError):
+    """Raised when EM ARG reconstruction / rate estimation fails."""
+
+
 def annualize_reassortment_rate(rate, tree_time_unit, generation_time_days, clock_rate):
+    if rate is None:
+        return None
     unit = normalize_cli_tree_time_unit(tree_time_unit)
     if unit == TREE_TIME_UNIT_TIME:
         return float(rate)
     if unit == TREE_TIME_UNIT_GENERATIONS:
         return generation_rate_to_annual_rate(rate, generation_time_days)
+    if unit == TREE_TIME_UNIT_DIVERGENCE and clock_rate is not None:
+        return float(rate) * float(clock_rate)
+    return None
+
+
+def annualize_recombination_rate(rate, tree_time_unit, clock_rate=None):
+    """Convert a recombination rate to per-site-per-year when time or clock scale is known.
+
+    Unlike ``annualize_reassortment_rate``, this never applies influenza's
+    generation-time scaling to generation-unit recombination trees.
+    """
+    if rate is None:
+        return None
+    unit = normalize_cli_tree_time_unit(tree_time_unit)
+    if unit == TREE_TIME_UNIT_TIME:
+        return float(rate)
     if unit == TREE_TIME_UNIT_DIVERGENCE and clock_rate is not None:
         return float(rate) * float(clock_rate)
     return None
@@ -220,14 +243,17 @@ def write_reassortment_event_clusters(output_dir, cluster_summary):
     return path
 
 
+def _segment_name_from_file(seq_file):
+    name = os.path.basename(seq_file)
+    for suffix in (".fasta.aln", ".fa.aln", ".fasta", ".aln", ".fa"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return name.replace("_aligned_common", "")
+
+
 def _segment_names_from_files(seq_files):
-    return [
-        os.path.basename(seq_file)
-        .replace(".fasta", "")
-        .replace("_aligned_common", "")
-        .replace(".aln", "")
-        for seq_file in seq_files
-    ]
+    return [_segment_name_from_file(seq_file) for seq_file in seq_files]
 
 
 def add_reassortment_cluster_diagnostics(
@@ -427,9 +453,9 @@ def infer_ml_trees(seq_files, output_dir, temp_dir, raxml_path='raxml-ng', raxml
 
     raxml = RAxMLRunner(raxml_path=raxml_path, temp_dir=temp_dir, threads=raxml_threads)
     ml_tree_files = []
+    segment_names = _segment_names_from_files(seq_files)
 
-    for i, seq_file in enumerate(seq_files):
-        segment_name = os.path.basename(seq_file).replace('.fasta', '').replace('_aligned_common', '')
+    for i, (seq_file, segment_name) in enumerate(zip(seq_files, segment_names)):
         logger.info(f"  Inferring tree for segment {i+1}/{len(seq_files)}: {segment_name}")
 
         tree_file = os.path.join(output_dir, f'{segment_name}_ML.tre')
@@ -499,8 +525,9 @@ def reconstruct_arg_basic(argb, ml_tree_files, seq_files, ref, rec_rate, output_
     # Save reconstructed local trees
     logger.info("  Saving ARG local trees...")
     arg_tree_files = []
+    segment_names = _segment_names_from_files(seq_files)
     for idx, tree in enumerate(tree_path):
-        seg_name = os.path.basename(seq_files[idx]).replace('.fasta', '').replace('_aligned_common', '')
+        seg_name = segment_names[idx]
         tree_file = os.path.join(output_dir, f'{seg_name}_ARG_local.tre')
         tree.write(path=tree_file, schema='newick', suppress_annotations=True, suppress_rooting=True)
         arg_tree_files.append(tree_file)
@@ -573,22 +600,24 @@ def run_em_estimation(
         ts_converter_name=ts_converter_name,
     )
 
-    logger.info(
-        f"  Final estimated rate: {rec_rate_est:.6f} {scar_model.rate_display_units}"
-    )
-    if scar_model.rate_units == "per_boundary_per_generation":
-        annual_rate = generation_rate_to_annual_rate(rec_rate_est, generation_time_days)
+    if rec_rate_est is not None:
         logger.info(
-            f"  Annualized reassortment rate: {annual_rate:.6f} per boundary per year "
-            f"(generation time {generation_time_days:.3f} days)"
+            f"  Final estimated rate: {rec_rate_est:.6f} {scar_model.rate_display_units}"
         )
+        if scar_model.rate_units == "per_boundary_per_generation":
+            annual_rate = generation_rate_to_annual_rate(rec_rate_est, generation_time_days)
+            logger.info(
+                f"  Annualized reassortment rate: {annual_rate:.6f} per boundary per year "
+                f"(generation time {generation_time_days:.3f} days)"
+            )
     logger.info(f"  Inferred recombination events: {int(n_recomb)}")
 
     # Save trees with recombination nodes (even if TreeSequence conversion fails)
     if tree_path_with_recs is not None:
         logger.info("  Saving ARG trees with recombination nodes...")
+        segment_names = _segment_names_from_files(seq_files)
         for idx, tree in enumerate(tree_path_with_recs):
-            seg_name = os.path.basename(seq_files[idx]).replace('.fasta', '').replace('_aligned_common', '').replace('.aln', '')
+            seg_name = segment_names[idx]
             tree_file = os.path.join(output_dir, f'{seg_name}_ARG_with_recomb.tre')
             tree.write(path=tree_file, schema='newick', suppress_annotations=True, suppress_rooting=True)
             logger.info(f"    -> {tree_file}")
@@ -604,9 +633,8 @@ def run_em_estimation(
         logger.info(f"  TreeSequence saved: {ts_file}")
     else:
         logger.warning("  TreeSequence conversion failed - no .trees file saved")
-        # Don't raise - we still have the trees with recombination nodes
         if tree_path_with_recs is None:
-            raise ValueError("TreeSequence conversion failed and no tree path available")
+            logger.error("  No annotated tree path was produced during EM")
 
     return ts, rec_rate_est, n_recomb, diagnostics
 
@@ -636,8 +664,18 @@ def extract_recombination_info(ts, seq_files, output_dir):
     logger.info("Step 4: Extracting recombination information")
     logger.info("=" * 60)
 
-    node_flags = ts.tables.nodes.flags
-    node_times = ts.tables.nodes.time
+    node_times = getattr(ts, "nodes_time", None)
+    if node_times is None:
+        node_times = ts.tables.nodes.time
+
+    edges_parent = getattr(ts, "edges_parent", None)
+    edges_left = getattr(ts, "edges_left", None)
+    edges_right = getattr(ts, "edges_right", None)
+    if edges_parent is None or edges_left is None or edges_right is None:
+        edges = ts.tables.edges
+        edges_parent = edges.parent
+        edges_left = edges.left
+        edges_right = edges.right
 
     recomb_summary = summarize_recombination_events(ts)
     recomb_node_ids = recomb_summary["recomb_node_ids"]
@@ -662,14 +700,12 @@ def extract_recombination_info(ts, seq_files, output_dir):
         time = node_times[node_id]
 
         # Find edges involving this recombination node
-        edges = ts.tables.edges
-        parent_edges = edges.parent == node_id
-        child_edges = edges.child == node_id
+        parent_edges = edges_parent == node_id
 
         if np.any(parent_edges):
             edge_idx = np.where(parent_edges)[0][0]
-            left = edges.left[edge_idx]
-            right = edges.right[edge_idx]
+            left = edges_left[edge_idx]
+            right = edges_right[edge_idx]
         else:
             left, right = None, None
 
@@ -729,7 +765,7 @@ def extract_recombination_info(ts, seq_files, output_dir):
     }
 
 
-def map_recombinations_to_segments(recomb_info, seq_files):
+def map_recombinations_to_segments(recomb_info, seq_files, segment_lengths=None):
     """
     Map recombination events to segment boundaries (for reassortment analysis).
 
@@ -739,17 +775,16 @@ def map_recombinations_to_segments(recomb_info, seq_files):
     logger.info("Step 5: Mapping recombinations to segment boundaries")
     logger.info("=" * 60)
 
-    # Calculate segment boundaries
+    if segment_lengths is None:
+        segment_lengths = get_segment_lengths(seq_files)
+    segment_names = _segment_names_from_files(seq_files)
+
+    # Calculate segment boundaries from precomputed lengths
     segment_boundaries = [0]
     cumulative = 0
-    segment_names = []
-
-    for sf in seq_files:
-        from Bio import SeqIO
-        seg_length = len(list(SeqIO.parse(sf, "fasta"))[0])
-        cumulative += seg_length
+    for seg_length in segment_lengths:
+        cumulative += int(seg_length)
         segment_boundaries.append(cumulative)
-        segment_names.append(os.path.basename(sf).replace('.fasta', '').replace('_aligned_common', ''))
 
     logger.info("  Segment boundaries:")
     for i, (name, start, end) in enumerate(zip(segment_names, segment_boundaries[:-1], segment_boundaries[1:])):
@@ -788,13 +823,13 @@ Examples:
     )
 
     parser.add_argument('--alignments', '-a', type=str, default=None,
-                        help='Directory containing alignment files (.fasta or .aln)')
+                        help='Directory containing alignment files (.fasta, .aln, or .fa)')
     parser.add_argument('--trees', '-t', type=str, default=None,
                         help='Directory containing pre-computed tree files (.tre)')
     parser.add_argument('--output', '-o', type=str, default=None,
                         help='Output directory (default: TestFiles/Outputs/arg_output_TIMESTAMP)')
     parser.add_argument('--rec-rate', type=float, default=None,
-                        help='Initial rate in model-native units. Recombination mode uses per site per generation; reassortment mode uses per boundary per generation.')
+                        help='Initial rate in model-native units matching --analysis-mode and --tree-time-unit.')
     parser.add_argument('--rec-rate-lower', type=float, default=None,
                         help='Lower optimization bound in model-native units (defaults depend on analysis mode).')
     parser.add_argument('--rec-rate-upper', type=float, default=None,
@@ -849,8 +884,173 @@ Examples:
                         help='Clock rate in substitutions/site/year. Only used to annualize divergence-unit trees.')
     parser.add_argument('--generation-time-days', type=float, default=3.0,
                         help='Generation time used when annualizing generation-unit reassortment rates (default: 3.0)')
+    parser.add_argument('--keep-temp', action='store_true',
+                        help='Keep temporary working directory inside output_dir after completion (for debugging)')
 
     return parser.parse_args()
+
+
+def _discover_inputs(alignment_dir, tree_dir):
+    raw_seq_files = sorted(
+        os.path.join(alignment_dir, f)
+        for f in os.listdir(alignment_dir)
+        if f.endswith(('.fasta', '.aln', '.fa'))
+    )
+    if not raw_seq_files:
+        raise ValueError(f"No alignment files (.fasta, .aln, .fa) found in {alignment_dir}")
+
+    logger.info(f"\nInput alignments ({len(raw_seq_files)} segments):")
+    for sf in raw_seq_files:
+        logger.info(f"  - {os.path.basename(sf)}")
+
+    precomputed_trees = []
+    use_precomputed = True
+    if os.path.isdir(tree_dir):
+        for sf in raw_seq_files:
+            tree_file = find_matching_tree(sf, tree_dir)
+            if tree_file:
+                precomputed_trees.append(tree_file)
+            else:
+                use_precomputed = False
+                logger.warning(f"No matching tree found for: {os.path.basename(sf)}")
+                break
+    else:
+        use_precomputed = False
+
+    if use_precomputed and len(precomputed_trees) == len(raw_seq_files):
+        logger.info(f"\nUsing pre-computed trees from {tree_dir}")
+        for tf in precomputed_trees:
+            logger.info(f"  - {os.path.basename(tf)}")
+        return raw_seq_files, precomputed_trees
+
+    return raw_seq_files, None
+
+
+def _build_scar_model(
+    analysis_mode,
+    initial_rate,
+    ne,
+    genome_length,
+    boundary_positions,
+    rate_bounds,
+    tree_time_unit,
+):
+    if analysis_mode == ANALYSIS_MODE_REASSORTMENT:
+        scar_model = BoundarySCAR(
+            rec_rate=initial_rate,
+            M=[[0]],  # Single population (no migration)
+            Ne=ne,
+            genome_length=genome_length,
+            boundary_positions=boundary_positions,
+            bounds=rate_bounds,
+        )
+    else:
+        scar_model = SCAR(
+            rec_rate=initial_rate,
+            M=[[0]],  # Single population (no migration)
+            Ne=ne,
+            genome_length=genome_length,
+            bounds=rate_bounds,
+        )
+    apply_rate_unit_metadata(scar_model, tree_time_unit)
+    return scar_model
+
+
+def _finalize_and_write_diagnostics(
+    output_dir,
+    args,
+    analysis_mode,
+    initial_rate,
+    rate_bounds,
+    rec_rate_est,
+    n_recomb,
+    ts,
+    seq_files,
+    segment_lengths,
+    boundary_positions,
+    em_diagnostics,
+    em_failed,
+):
+    if analysis_mode == ANALYSIS_MODE_REASSORTMENT:
+        rate_units, rate_display_units = get_reassortment_rate_units(args.tree_time_unit)
+        annual_rate = annualize_reassortment_rate(
+            rec_rate_est,
+            args.tree_time_unit,
+            args.generation_time_days,
+            args.clock_rate,
+        )
+    else:
+        rate_units, rate_display_units = get_recombination_rate_units(args.tree_time_unit)
+        annual_rate = annualize_recombination_rate(
+            rec_rate_est,
+            args.tree_time_unit,
+            clock_rate=args.clock_rate,
+        )
+
+    logger.info("\n" + "=" * 60)
+    logger.info("ANALYSIS FAILED (EM ERROR)" if em_failed else "ANALYSIS COMPLETE")
+    logger.info("=" * 60)
+    logger.info(f"Output directory: {output_dir}")
+    logger.info(f"Number of segments: {len(seq_files)}")
+    if analysis_mode == ANALYSIS_MODE_REASSORTMENT:
+        if rec_rate_est is not None:
+            logger.info(f"Estimated reassortment rate: {rec_rate_est:.6f} {rate_display_units}")
+            if annual_rate is not None:
+                logger.info(f"Estimated reassortment rate (annualized): {annual_rate:.6f} per boundary per year")
+            else:
+                logger.info("Estimated reassortment rate was not annualized; provide --clock-rate for divergence trees")
+        else:
+            logger.info("Estimated reassortment rate: unavailable (EM failed)")
+    else:
+        if rec_rate_est is not None:
+            logger.info(f"Estimated recombination rate: {rec_rate_est:.6f} {rate_display_units}")
+            if annual_rate is not None and args.tree_time_unit != TREE_TIME_UNIT_TIME:
+                logger.info(f"Estimated recombination rate (annualized): {annual_rate:.6f} per site per year")
+        else:
+            logger.info("Estimated recombination rate: unavailable (EM failed)")
+    if ts is not None:
+        logger.info(f"Recombination events detected: {int(n_recomb)}")
+        logger.info(f"TreeSequence file: {os.path.join(output_dir, 'arg_treesequence.trees')}")
+
+    em_diagnostics.update(
+        {
+            "analysis_mode": analysis_mode,
+            "seed": args.seed,
+            "generation_time_days": (
+                args.generation_time_days if analysis_mode == ANALYSIS_MODE_REASSORTMENT else None
+            ),
+            "tree_time_unit": args.tree_time_unit,
+            "clock_rate_subs_per_site_per_year": args.clock_rate,
+            "initial_rate": initial_rate,
+            "rate_bounds": list(rate_bounds),
+            "estimated_rate": rec_rate_est,
+            "estimated_rate_units": rate_units,
+            "estimated_rate_display_units": rate_display_units,
+            "estimated_rate_per_year": annual_rate,
+            "segment_lengths": segment_lengths,
+            "boundary_positions": boundary_positions,
+            "n_recomb_events": int(n_recomb),
+            "has_treesequence": ts is not None,
+        }
+    )
+    diagnostics_path = write_inference_diagnostics(output_dir, em_diagnostics)
+    logger.info(f"Inference diagnostics: {diagnostics_path}")
+    return diagnostics_path
+
+
+def _resolve_input_dir(path_arg, base_dir, default_subpath):
+    """Resolve an input directory relative to CWD first, falling back to repo base_dir."""
+    if not path_arg:
+        return os.path.join(base_dir, *default_subpath)
+    if os.path.isabs(path_arg):
+        return path_arg
+    cwd_candidate = os.path.abspath(path_arg)
+    if os.path.exists(cwd_candidate):
+        return cwd_candidate
+    base_candidate = os.path.join(base_dir, path_arg)
+    if os.path.exists(base_candidate):
+        return base_candidate
+    return cwd_candidate
 
 
 def main():
@@ -861,16 +1061,9 @@ def main():
     # Configuration
     BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    # Set alignment and tree directories
-    if args.alignments:
-        ALIGNMENT_DIR = args.alignments if os.path.isabs(args.alignments) else os.path.join(BASE_DIR, args.alignments)
-    else:
-        ALIGNMENT_DIR = os.path.join(BASE_DIR, 'TestFiles', 'alignments')
-
-    if args.trees:
-        TREE_DIR = args.trees if os.path.isabs(args.trees) else os.path.join(BASE_DIR, args.trees)
-    else:
-        TREE_DIR = os.path.join(BASE_DIR, 'TestFiles', 'trees')
+    # Set alignment and tree directories (prefer CWD-relative paths before repo-relative fallback)
+    ALIGNMENT_DIR = _resolve_input_dir(args.alignments, BASE_DIR, ('TestFiles', 'alignments'))
+    TREE_DIR = _resolve_input_dir(args.trees, BASE_DIR, ('TestFiles', 'trees'))
 
     # Analysis parameters
     TREE_TIME_UNIT = normalize_cli_tree_time_unit(args.tree_time_unit)
@@ -904,278 +1097,221 @@ def main():
     logger.info(f"Alignment directory: {ALIGNMENT_DIR}")
     logger.info(f"Tree directory: {TREE_DIR}")
 
-    # Get sequence files - support both .fasta and .aln extensions
-    raw_seq_files = sorted([
-        os.path.join(ALIGNMENT_DIR, f)
-        for f in os.listdir(ALIGNMENT_DIR)
-        if f.endswith('.fasta') or f.endswith('.aln')
-    ])
+    try:
+        raw_seq_files, raw_tree_files = _discover_inputs(ALIGNMENT_DIR, TREE_DIR)
 
-    logger.info(f"\nInput alignments ({len(raw_seq_files)} segments):")
-    for sf in raw_seq_files:
-        logger.info(f"  - {os.path.basename(sf)}")
-
-    # Check if pre-computed trees exist
-    use_precomputed = True
-    precomputed_trees = []
-    for sf in raw_seq_files:
-        tree_file = find_matching_tree(sf, TREE_DIR)
-        if tree_file:
-            precomputed_trees.append(tree_file)
-        else:
-            use_precomputed = False
-            logger.warning(f"No matching tree found for: {os.path.basename(sf)}")
-            break
-
-    if use_precomputed and len(precomputed_trees) == len(raw_seq_files):
-        logger.info(f"\nUsing pre-computed trees from {TREE_DIR}")
-        raw_tree_files = precomputed_trees
-        for tf in raw_tree_files:
-            logger.info(f"  - {os.path.basename(tf)}")
-    else:
-        raw_tree_files = None
-
-    prepared_inputs = prepare_analysis_inputs(
-        raw_seq_files,
-        raw_tree_files,
-        output_dir,
-        analysis_mode=ANALYSIS_MODE,
-        isolate_field=args.isolate_field,
-    )
-    seq_files = prepared_inputs.seq_files
-    if prepared_inputs.label_map_path:
-        logger.info(f"Derived label map: {prepared_inputs.label_map_path}")
-        logger.info(f"Normalized alignments: {prepared_inputs.normalized_alignments_dir}")
-        if prepared_inputs.tree_files:
-            logger.info(f"Normalized trees: {prepared_inputs.normalized_trees_dir}")
-
-    # Calculate total genome length after any reassortment normalization.
-    segment_lengths = get_segment_lengths(seq_files)
-    genome_length = sum(segment_lengths)
-    boundary_positions = get_boundary_positions(segment_lengths)
-    logger.info(f"\nTotal genome length: {genome_length} bp")
-    if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT:
-        logger.info(f"Segment boundary positions: {boundary_positions}")
-
-    if prepared_inputs.tree_files:
-        ml_tree_files = prepared_inputs.tree_files
-    else:
-        infer_tree_dir = (
-            prepared_inputs.normalized_trees_dir
-            if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT
-            else output_dir
+        prepared_inputs = prepare_analysis_inputs(
+            raw_seq_files,
+            raw_tree_files,
+            output_dir,
+            analysis_mode=ANALYSIS_MODE,
+            isolate_field=args.isolate_field,
         )
-        try:
-            ml_tree_files = infer_ml_trees(
-                seq_files, infer_tree_dir, temp_dir, RAXML_PATH, raxml_threads=RAXML_THREADS
-            )
-        except Exception as e:
-            logger.error(f"RAxML-NG failed: {e}")
-            raise RuntimeError(f"Could not find or infer trees for all segments: {e}")
+        seq_files = prepared_inputs.seq_files
+        if prepared_inputs.label_map_path:
+            logger.info(f"Derived label map: {prepared_inputs.label_map_path}")
+            logger.info(f"Normalized alignments: {prepared_inputs.normalized_alignments_dir}")
+            if prepared_inputs.tree_files:
+                logger.info(f"Normalized trees: {prepared_inputs.normalized_trees_dir}")
 
-    # Build consensus reference tree
-    ref = get_reference_tree(ml_tree_files, output_dir)
-
-    # Initialize Espalier components
-    logger.info("\nInitializing Espalier components...")
-    raxml = RAxMLRunner(raxml_path=RAXML_PATH, temp_dir=temp_dir, threads=RAXML_THREADS)
-    raxml_clock_rate = None
-    if TREE_TIME_UNIT == TREE_TIME_UNIT_TIME and args.clock_rate is not None:
-        raxml_clock_rate = float(args.clock_rate)
-    elif TREE_TIME_UNIT == TREE_TIME_UNIT_GENERATIONS and args.clock_rate is not None:
-        raxml_clock_rate = annual_rate_to_generation_rate(args.clock_rate, args.generation_time_days)
-    reconciler = Reconciler(
-        raxml,
-        lower_bound_ratio=LOWER_BOUND_RATIO,
-        prior_gamma=INITIAL_REC_RATE,
-        temp_dir=temp_dir,
-        beam_width=BEAM_WIDTH,
-        beam_mode=BEAM_MODE,
-        min_alt_logl_gain=MIN_ALT_LOGL_GAIN,
-        max_search_nodes=MAX_SEARCH_NODES,
-        tree_units=TREE_TIME_UNIT,
-        clock_rate=raxml_clock_rate,
-    )
-    argb = ARGBuilder(
-        reconciler,
-        raxml,
-        temp_dir=temp_dir,
-        seed=args.seed,
-        tree_units=TREE_TIME_UNIT,
-        clock_rate=raxml_clock_rate,
-    )
-
-    # Basic ARG reconstruction (caches candidate trellis for run_EM)
-    tree_path, arg_tree_files = reconstruct_arg_basic(
-        argb,
-        ml_tree_files,
-        seq_files,
-        ref,
-        INITIAL_REC_RATE,
-        output_dir,
-        boundary_mode=(ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT),
-    )
-
-    # EM-based rate estimation (optional)
-    ts = None
-    rec_rate_est = INITIAL_REC_RATE
-    n_recomb = 0
-
-    if args.skip_em:
-        logger.info("\nSkipping EM estimation (--skip-em flag set)")
-        em_diagnostics = {
-            "estimate_source": "skip_em",
-            "estimate_status": "skipped",
-            "rate_model_name": "unestimated",
-            "rate_units": "unestimated",
-            "rate_display_units": "unestimated",
-            "opt_bounds": list(RATE_BOUNDS),
-        }
-    else:
-        logger.info("\nInitializing SCAR coalescent model...")
+        # Calculate total genome length after any reassortment normalization.
+        segment_lengths = get_segment_lengths(seq_files)
+        genome_length = sum(segment_lengths)
+        boundary_positions = get_boundary_positions(segment_lengths)
+        logger.info(f"\nTotal genome length: {genome_length} bp")
         if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT:
-            scar_model = BoundarySCAR(
-                rec_rate=INITIAL_REC_RATE,
-                M=[[0]],  # Single population (no migration)
-                Ne=NE,
-                genome_length=genome_length,
-                boundary_positions=boundary_positions,
-                bounds=RATE_BOUNDS,
-            )
-            apply_rate_unit_metadata(scar_model, args.tree_time_unit)
+            logger.info(f"Segment boundary positions: {boundary_positions}")
+
+        if prepared_inputs.tree_files:
+            ml_tree_files = prepared_inputs.tree_files
         else:
-            scar_model = SCAR(
-                rec_rate=INITIAL_REC_RATE,
-                M=[[0]],  # Single population (no migration)
-                Ne=NE,
-                genome_length=genome_length,
-                bounds=RATE_BOUNDS,
+            infer_tree_dir = (
+                prepared_inputs.normalized_trees_dir
+                if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT
+                else output_dir
             )
-            apply_rate_unit_metadata(scar_model, args.tree_time_unit)
-
-        try:
-            ts, rec_rate_est, n_recomb, em_diagnostics = run_em_estimation(
-                argb, ml_tree_files, seq_files, ref, scar_model, output_dir, EM_ITERATIONS,
-                use_modern_converter=args.use_modern_converter,
-                generation_time_days=args.generation_time_days,
-            )
-
-            # Extract recombination information
-            recomb_info = extract_recombination_info(ts, seq_files, output_dir)
-
-            if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT:
-                map_recombinations_to_segments(recomb_info, seq_files)
-                cluster_summary = summarize_reassortment_event_clusters(
-                    argb,
-                    seq_files,
-                    output_dir,
-                    n_recomb=n_recomb,
+            try:
+                ml_tree_files = infer_ml_trees(
+                    seq_files, infer_tree_dir, temp_dir, RAXML_PATH, raxml_threads=RAXML_THREADS
                 )
-                if cluster_summary is not None:
-                    add_reassortment_cluster_diagnostics(
-                        em_diagnostics,
-                        cluster_summary,
-                        ordered_structural_recombination_events=n_recomb,
-                    )
-                    invariant_rate = apply_order_invariant_rate_estimate(
-                        scar_model,
-                        ts,
-                        cluster_summary,
-                        em_diagnostics,
-                        rec_rate_est,
-                        argb=argb,
-                        tree_intervals=[(s.start, s.end) for s in argb.segments],
-                    )
-                    if invariant_rate is not None:
-                        rec_rate_est = invariant_rate
+            except Exception as e:
+                logger.error(f"RAxML-NG failed: {e}")
+                raise RuntimeError(f"Could not find or infer trees for all segments: {e}") from e
 
-        except Exception as e:
-            logger.error(f"EM estimation failed: {e}")
-            logger.info("Continuing with basic ARG reconstruction results...")
-            import traceback
-            logger.debug(traceback.format_exc())
+        # Build consensus reference tree
+        ref = get_reference_tree(ml_tree_files, output_dir)
+
+        # Initialize Espalier components
+        logger.info("\nInitializing Espalier components...")
+        raxml = RAxMLRunner(raxml_path=RAXML_PATH, temp_dir=temp_dir, threads=RAXML_THREADS)
+        raxml_clock_rate = None
+        if TREE_TIME_UNIT == TREE_TIME_UNIT_TIME and args.clock_rate is not None:
+            raxml_clock_rate = float(args.clock_rate)
+        elif (
+            ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT
+            and TREE_TIME_UNIT == TREE_TIME_UNIT_GENERATIONS
+            and args.clock_rate is not None
+        ):
+            raxml_clock_rate = annual_rate_to_generation_rate(args.clock_rate, args.generation_time_days)
+        reconciler = Reconciler(
+            raxml,
+            lower_bound_ratio=LOWER_BOUND_RATIO,
+            prior_gamma=INITIAL_REC_RATE,
+            temp_dir=temp_dir,
+            beam_width=BEAM_WIDTH,
+            beam_mode=BEAM_MODE,
+            min_alt_logl_gain=MIN_ALT_LOGL_GAIN,
+            max_search_nodes=MAX_SEARCH_NODES,
+            tree_units=TREE_TIME_UNIT,
+            clock_rate=raxml_clock_rate,
+        )
+        argb = ARGBuilder(
+            reconciler,
+            raxml,
+            temp_dir=temp_dir,
+            seed=args.seed,
+            tree_units=TREE_TIME_UNIT,
+            clock_rate=raxml_clock_rate,
+        )
+
+        # Basic ARG reconstruction (caches candidate trellis for run_EM)
+        reconstruct_arg_basic(
+            argb,
+            ml_tree_files,
+            seq_files,
+            ref,
+            INITIAL_REC_RATE,
+            output_dir,
+            boundary_mode=(ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT),
+        )
+
+        # EM-based rate estimation (optional)
+        ts = None
+        rec_rate_est = INITIAL_REC_RATE if args.skip_em else None
+        n_recomb = 0
+        em_diagnostics = None
+        em_failed = False
+        em_error = None
+
+        if args.skip_em:
+            logger.info("\nSkipping EM estimation (--skip-em flag set)")
             em_diagnostics = {
-                "estimate_source": "em_failure",
-                "estimate_status": "failed",
-                "rate_model_name": getattr(scar_model, "rate_model_name", "unknown"),
-                "rate_units": getattr(scar_model, "rate_units", "unknown"),
-                "rate_display_units": getattr(scar_model, "rate_display_units", "unknown"),
+                "estimate_source": "skip_em",
+                "estimate_status": "skipped",
+                "rate_model_name": "unestimated",
+                "rate_units": "unestimated",
+                "rate_display_units": "unestimated",
                 "opt_bounds": list(RATE_BOUNDS),
             }
-
-    # Final summary
-    logger.info("\n" + "=" * 60)
-    logger.info("ANALYSIS COMPLETE")
-    logger.info("=" * 60)
-    logger.info(f"Output directory: {output_dir}")
-    logger.info(f"Number of segments: {len(seq_files)}")
-    if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT:
-        rate_units, rate_display_units = get_reassortment_rate_units(args.tree_time_unit)
-        annual_rate = annualize_reassortment_rate(
-            rec_rate_est,
-            args.tree_time_unit,
-            args.generation_time_days,
-            args.clock_rate,
-        )
-        logger.info(f"Estimated reassortment rate: {rec_rate_est:.6f} {rate_display_units}")
-        if annual_rate is not None:
-            logger.info(f"Estimated reassortment rate (annualized): {annual_rate:.6f} per boundary per year")
         else:
-            logger.info("Estimated reassortment rate was not annualized; provide --clock-rate for divergence trees")
-    else:
-        _, recomb_display = get_recombination_rate_units(args.tree_time_unit)
-        logger.info(f"Estimated recombination rate: {rec_rate_est:.6f} {recomb_display}")
-    if ts:
-        logger.info(f"Recombination events detected: {int(n_recomb)}")
-        logger.info(f"TreeSequence file: {os.path.join(output_dir, 'arg_treesequence.trees')}")
+            logger.info("\nInitializing SCAR coalescent model...")
+            scar_model = _build_scar_model(
+                ANALYSIS_MODE,
+                INITIAL_REC_RATE,
+                NE,
+                genome_length,
+                boundary_positions,
+                RATE_BOUNDS,
+                args.tree_time_unit,
+            )
 
-    annual_rate = (
-        annualize_reassortment_rate(
-            rec_rate_est,
-            args.tree_time_unit,
-            args.generation_time_days,
-            args.clock_rate,
+            try:
+                ts, rec_rate_est, n_recomb, em_diagnostics = run_em_estimation(
+                    argb,
+                    ml_tree_files,
+                    seq_files,
+                    ref,
+                    scar_model,
+                    output_dir,
+                    EM_ITERATIONS,
+                    use_modern_converter=args.use_modern_converter,
+                    generation_time_days=args.generation_time_days,
+                )
+
+                if ts is not None:
+                    recomb_info = extract_recombination_info(ts, seq_files, output_dir)
+
+                    if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT:
+                        map_recombinations_to_segments(
+                            recomb_info, seq_files, segment_lengths=segment_lengths
+                        )
+                        cluster_summary = summarize_reassortment_event_clusters(
+                            argb,
+                            seq_files,
+                            output_dir,
+                            n_recomb=n_recomb,
+                        )
+                        if cluster_summary is not None:
+                            add_reassortment_cluster_diagnostics(
+                                em_diagnostics,
+                                cluster_summary,
+                                ordered_structural_recombination_events=n_recomb,
+                            )
+                            invariant_rate = apply_order_invariant_rate_estimate(
+                                scar_model,
+                                ts,
+                                cluster_summary,
+                                em_diagnostics,
+                                rec_rate_est,
+                                argb=argb,
+                                tree_intervals=[(s.start, s.end) for s in argb.segments],
+                            )
+                            if invariant_rate is not None:
+                                rec_rate_est = invariant_rate
+                else:
+                    em_failed = True
+                    em_error = "EM estimation did not produce a valid TreeSequence"
+                    logger.error("%s; skipping TreeSequence-dependent extraction.", em_error)
+                    em_diagnostics = dict(em_diagnostics or {})
+                    em_diagnostics.setdefault("estimate_source", "em_failure")
+                    em_diagnostics.setdefault("estimate_status", "failed")
+                    em_diagnostics["em_error"] = em_error
+
+            except Exception as e:
+                em_failed = True
+                em_error = f"{type(e).__name__}: {e}"
+                logger.exception("EM estimation failed: %s", e)
+                if em_diagnostics is None:
+                    em_diagnostics = {
+                        "estimate_source": "em_failure",
+                        "estimate_status": "failed",
+                        "rate_model_name": getattr(scar_model, "rate_model_name", "unknown"),
+                        "rate_units": getattr(scar_model, "rate_units", "unknown"),
+                        "rate_display_units": getattr(scar_model, "rate_display_units", "unknown"),
+                        "opt_bounds": list(RATE_BOUNDS),
+                    }
+                    rec_rate_est = None
+                else:
+                    em_diagnostics = dict(em_diagnostics)
+                em_diagnostics["em_error"] = em_error
+
+        _finalize_and_write_diagnostics(
+            output_dir=output_dir,
+            args=args,
+            analysis_mode=ANALYSIS_MODE,
+            initial_rate=INITIAL_REC_RATE,
+            rate_bounds=RATE_BOUNDS,
+            rec_rate_est=rec_rate_est,
+            n_recomb=n_recomb,
+            ts=ts,
+            seq_files=seq_files,
+            segment_lengths=segment_lengths,
+            boundary_positions=boundary_positions,
+            em_diagnostics=em_diagnostics,
+            em_failed=em_failed,
         )
-        if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT
-        else annualize_reassortment_rate(
-            rec_rate_est,
-            args.tree_time_unit,
-            args.generation_time_days,
-            args.clock_rate,
-        )
-    )
-    rate_units, rate_display_units = (
-        get_reassortment_rate_units(args.tree_time_unit)
-        if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT
-        else get_recombination_rate_units(args.tree_time_unit)
-    )
-    em_diagnostics.update(
-        {
-            "analysis_mode": ANALYSIS_MODE,
-            "seed": args.seed,
-            "generation_time_days": args.generation_time_days,
-            "tree_time_unit": args.tree_time_unit,
-            "clock_rate_subs_per_site_per_year": args.clock_rate,
-            "initial_rate": INITIAL_REC_RATE,
-            "rate_bounds": list(RATE_BOUNDS),
-            "estimated_rate": rec_rate_est,
-            "estimated_rate_units": rate_units,
-            "estimated_rate_display_units": rate_display_units,
-            "estimated_rate_per_year": annual_rate,
-            "segment_lengths": segment_lengths,
-            "boundary_positions": boundary_positions,
-            "n_recomb_events": int(n_recomb),
-            "has_treesequence": bool(ts),
-        }
-    )
-    diagnostics_path = write_inference_diagnostics(output_dir, em_diagnostics)
-    logger.info(f"Inference diagnostics: {diagnostics_path}")
 
-    # Cleanup temp directory (optional)
-    # shutil.rmtree(temp_dir)
+        if em_failed:
+            raise EMAnalysisError(em_error or "EM estimation failed")
 
-    return output_dir
+        return output_dir
+    finally:
+        if not args.keep_temp and os.path.isdir(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 if __name__ == '__main__':
-    output_dir = main()
+    try:
+        output_dir = main()
+    except EMAnalysisError:
+        sys.exit(1)
