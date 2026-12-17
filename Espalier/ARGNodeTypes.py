@@ -78,6 +78,46 @@ def count_recombinant_nodes(flags):
     return int(np.count_nonzero(flags_array & np.uint64(RECOMBINANT_FLAG)))
 
 
+def _get_ts_array(ts, direct_attr, table_name, column_name):
+    """Read a TreeSequence array column zero-copy, falling back to ts.tables for mocks."""
+    value = getattr(ts, direct_attr, None)
+    if value is not None:
+        return value
+    tables = getattr(ts, "tables", None)
+    table = getattr(tables, table_name, None)
+    if table is None:
+        return None
+    return getattr(table, column_name, None)
+
+
+def get_nodes_flags(ts):
+    return _get_ts_array(ts, "nodes_flags", "nodes", "flags")
+
+
+def get_nodes_time(ts):
+    return _get_ts_array(ts, "nodes_time", "nodes", "time")
+
+
+def get_nodes_population(ts):
+    return _get_ts_array(ts, "nodes_population", "nodes", "population")
+
+
+def get_edges_child(ts):
+    return _get_ts_array(ts, "edges_child", "edges", "child")
+
+
+def get_edges_parent(ts):
+    return _get_ts_array(ts, "edges_parent", "edges", "parent")
+
+
+def get_edges_left(ts):
+    return _get_ts_array(ts, "edges_left", "edges", "left")
+
+
+def get_edges_right(ts):
+    return _get_ts_array(ts, "edges_right", "edges", "right")
+
+
 def summarize_recombination_events(ts):
     """
     Summarize recombination events from TreeSequence edge structure.
@@ -88,10 +128,8 @@ def summarize_recombination_events(ts):
     unpaired nodes.
     """
 
-    tables = getattr(ts, "tables", None)
-    nodes = getattr(tables, "nodes", None)
-    edges = getattr(tables, "edges", None)
-    if nodes is None or not hasattr(nodes, "flags"):
+    raw_flags = get_nodes_flags(ts)
+    if raw_flags is None:
         return {
             "events": [],
             "n_events": 0,
@@ -102,13 +140,14 @@ def summarize_recombination_events(ts):
             "children_with_unpaired_recomb_parents": [],
         }
 
-    flags = np.asarray(nodes.flags, dtype=np.uint64)
+    flags = np.asarray(raw_flags, dtype=np.uint64)
     recomb_node_ids = [
         int(idx)
         for idx in np.where((flags & np.uint64(RECOMBINANT_FLAG)) != 0)[0]
     ]
 
-    if edges is None or len(edges.child) == 0:
+    edges_child = get_edges_child(ts)
+    if edges_child is None or len(edges_child) == 0:
         return {
             "events": [],
             "n_events": 0,
@@ -119,8 +158,12 @@ def summarize_recombination_events(ts):
             "children_with_unpaired_recomb_parents": [],
         }
 
+    edges_parent = get_edges_parent(ts)
+    edges_left = get_edges_left(ts)
+    edges_right = get_edges_right(ts)
+
     child_to_edge_indexes = {}
-    for edge_index, child in enumerate(edges.child):
+    for edge_index, child in enumerate(edges_child):
         child_to_edge_indexes.setdefault(int(child), []).append(edge_index)
 
     events = []
@@ -128,17 +171,17 @@ def summarize_recombination_events(ts):
     paired_recomb_node_ids = set()
     for child, edge_indexes in sorted(child_to_edge_indexes.items()):
         recomb_parent_ids = sorted({
-            int(edges.parent[edge_index])
+            int(edges_parent[edge_index])
             for edge_index in edge_indexes
-            if is_recombinant(flags[int(edges.parent[edge_index])])
+            if is_recombinant(flags[int(edges_parent[edge_index])])
         })
         if len(recomb_parent_ids) == 2:
             parent_intervals = []
             for parent_id in recomb_parent_ids:
                 intervals = [
-                    (float(edges.left[edge_index]), float(edges.right[edge_index]))
+                    (float(edges_left[edge_index]), float(edges_right[edge_index]))
                     for edge_index in edge_indexes
-                    if int(edges.parent[edge_index]) == parent_id
+                    if int(edges_parent[edge_index]) == parent_id
                 ]
                 parent_intervals.append(
                     {

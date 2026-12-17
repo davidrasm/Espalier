@@ -10,11 +10,23 @@
 ##
 ##########################
 
+from types import SimpleNamespace
+
 import numpy as np
 from scipy.linalg import expm
 from scipy.optimize import OptimizeResult
 
-from Espalier.ARGNodeTypes import classify_node_flags, is_recombinant
+from Espalier.ARGNodeTypes import (
+    classify_node_flags,
+    get_edges_child,
+    get_edges_left,
+    get_edges_parent,
+    get_edges_right,
+    get_nodes_flags,
+    get_nodes_population,
+    get_nodes_time,
+    is_recombinant,
+)
 
 
 def _merge_intervals(intervals):
@@ -78,10 +90,10 @@ class SCAR(object):
     @staticmethod
     def _build_edge_index(ts):
         """Pre-index edges in one O(E) pass to avoid O(N*E) array scans."""
-        children_arr = np.asarray(ts.tables.edges.child)
-        parents_arr = np.asarray(ts.tables.edges.parent)
-        lefts_arr = np.asarray(ts.tables.edges.left, dtype=float)
-        rights_arr = np.asarray(ts.tables.edges.right, dtype=float)
+        children_arr = np.asarray(get_edges_child(ts))
+        parents_arr = np.asarray(get_edges_parent(ts))
+        lefts_arr = np.asarray(get_edges_left(ts), dtype=float)
+        rights_arr = np.asarray(get_edges_right(ts), dtype=float)
 
         children_by_parent = {}
         parents_by_child = {}
@@ -176,9 +188,9 @@ class SCAR(object):
             lefts,
         ) = self._build_edge_index(ts)
 
-        node_flags = np.asarray(ts.tables.nodes.flags)
-        node_times = np.asarray(ts.tables.nodes.time, dtype=float)
-        populations = np.asarray(ts.tables.nodes.population)
+        node_flags = np.asarray(get_nodes_flags(ts))
+        node_times = np.asarray(get_nodes_time(ts), dtype=float)
+        populations = np.asarray(get_nodes_population(ts))
 
         # Maximum parent time for each node: a lineage has no ancestral edges
         # (and cannot undergo further coalescent/recombination waiting) once the
@@ -463,7 +475,7 @@ class SCAR(object):
                     reason="nonpositive_event_probability",
                     order_idx=order_idx,
                     node_id=idx,
-                    event=ts.tables.nodes[idx],
+                    event=SimpleNamespace(time=event_time, flags=event_flag),
                     event_type=event_type,
                     event_prob=event_prob,
                 )
@@ -473,7 +485,7 @@ class SCAR(object):
                     reason="nonfinite_waiting_time_probability",
                     order_idx=order_idx,
                     node_id=idx,
-                    event=ts.tables.nodes[idx],
+                    event=SimpleNamespace(time=event_time, flags=event_flag),
                     event_type=event_type,
                     event_prob=event_prob,
                     log_no_coal=log_no_coal,
@@ -487,7 +499,7 @@ class SCAR(object):
                     reason="nonfinite_log_likelihood",
                     order_idx=order_idx,
                     node_id=idx,
-                    event=ts.tables.nodes[idx],
+                    event=SimpleNamespace(time=event_time, flags=event_flag),
                     event_type=event_type,
                     event_prob=event_prob,
                     log_no_coal=log_no_coal,
