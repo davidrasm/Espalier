@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 import dendropy
 import logging
+from Espalier import TreeOps
 from Espalier.RAxMLConfig import resolve_raxml_path
 from Espalier.TreeTime import reroot_at_midpoint_preserving_taxa
 
@@ -35,7 +36,7 @@ def serialize_tree_for_raxml(tree, min_branch_length=1e-9, branch_scale=1.0):
     has_unifurcation = any(
         len(node.child_nodes()) == 1 for node in tree.postorder_internal_node_iter()
     )
-    target = tree.clone(depth=2) if has_unifurcation else tree
+    target = TreeOps.clone_tree(tree) if has_unifurcation else tree
     if has_unifurcation:
         target.suppress_unifurcations(update_bipartitions=False)
 

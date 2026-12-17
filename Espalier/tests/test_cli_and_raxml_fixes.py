@@ -1152,3 +1152,225 @@ def test_packaging_files_have_realistic_consistent_bounds_and_drop_unused_deps()
     readme_text = (REPO_ROOT / "README.md").read_text()
     assert "docs/raxml_v2_validation_20260914.md" not in readme_text
     assert "docs/arg_support_benchmark.md" not in readme_text
+
+
+# ---------------------------------------------------------------------------
+# 6. Cross-module integration verification
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("tree_units_in", "expected_tskit_units", "expected_diag_units"),
+    [
+        ("substitutions", "uncalibrated", "substitutions"),
+        ("dated", "years", "dated"),
+        ("generations", "generations", "dated"),
+    ],
+)
+@pytest.mark.parametrize("converter_kind", ["modern", "legacy"])
+def test_argbuilder_run_em_propagates_tree_units_and_tip_metadata(
+    tmp_path, monkeypatch, tree_units_in, expected_tskit_units, expected_diag_units, converter_kind
+):
+    from Espalier import Dendro2TSConverter, ModernDendro2TSConverter
+    from Espalier.ARGBuilder import ARGBuilder, _get_rSPR_array
+    from Espalier.Reconciler import Reconciler
+    from Espalier.SCARLikelihood import SCAR
+
+    ns = dendropy.TaxonNamespace()
+    t1 = _tree("((tax_A:1.0,tax_B:1.0):1.0,(tax_C:1.0,tax_D:1.0):1.0);", namespace=ns)
+    t2 = _tree("((tax_A:1.0,tax_C:1.0):1.0,(tax_B:1.0,tax_D:1.0):1.0);", namespace=ns)
+
+    seq1 = tmp_path / "seg1.fasta"
+    seq2 = tmp_path / "seg2.fasta"
+    fasta = ">tax_A\nACGTACGTAC\n>tax_B\nACGTACGTAC\n>tax_C\nACGTACGTAC\n>tax_D\nACGTACGTAC\n"
+    seq1.write_text(fasta)
+    seq2.write_text(fasta)
+
+    tree1_file = tmp_path / "seg1.tre"
+    tree2_file = tmp_path / "seg2.tre"
+    t1.write(path=str(tree1_file), schema="newick", suppress_rooting=True, unquoted_underscores=True)
+    t2.write(path=str(tree2_file), schema="newick", suppress_rooting=True, unquoted_underscores=True)
+
+    raxml = RAxMLRunner(temp_dir=str(tmp_path))
+    rec = Reconciler(raxml, temp_dir=str(tmp_path), tree_units=tree_units_in)
+    argb = ARGBuilder(rec, raxml, temp_dir=str(tmp_path), seed=7)
+    assert argb.tree_units == expected_diag_units
+    assert argb.raw_tree_units == tree_units_in
+
+    trellis = [
+        dendropy.TreeList([t1], taxon_namespace=ns),
+        dendropy.TreeList([t2], taxon_namespace=ns),
+    ]
+    sources = [["ML"], ["ML"]]
+    likes = [[-10.0], [-10.0]]
+    rspr = _get_rSPR_array(trellis)
+
+    def _stub_bundle(self, local_tree_files, seq_files, ref, reuse_trellis=True):
+        self._get_genome_segments(seq_files)
+        return self._clone_trellis(trellis, sources) + (likes, rspr)
+
+    monkeypatch.setattr(ARGBuilder, "_get_or_build_trellis_bundle", _stub_bundle)
+
+    scar = SCAR(1e-3, [[0]], 1.0, 20, bounds=(0.0, 1.0))
+    ts_converter = (
+        ModernDendro2TSConverter.convert
+        if converter_kind == "modern"
+        else Dendro2TSConverter.convert
+    )
+    ts, _rate, n_events, diagnostics = argb.run_EM(
+        [str(tree1_file), str(tree2_file)],
+        [str(seq1), str(seq2)],
+        t1,
+        scar,
+        iters=1,
+        return_diagnostics=True,
+        ts_converter=ts_converter,
+        ts_converter_name=converter_kind,
+    )
+
+    assert ts is not None
+    assert n_events >= 1
+    assert ts.time_units == expected_tskit_units
+    assert diagnostics["tree_units"] == expected_diag_units
+    tip_names = sorted(
+        ts.node(sample_id).metadata["name"] for sample_id in ts.samples()
+    )
+    assert tip_names == ["tax_A", "tax_B", "tax_C", "tax_D"]
+
+    # Order-invariant canonical exposure TreeSequence also preserves raw_tree_units.
+    if converter_kind == "modern":
+        canonical_ts = RunArgAnalysis._canonical_exposure_treesequence(
+            argb.last_clean_tree_path, [(0, 10), (10, 20)], tree_units=argb.raw_tree_units
+        )
+        assert canonical_ts is not None
+        assert canonical_ts.time_units == expected_tskit_units
+
+
+def test_extract_recombination_info_handles_multi_breakpoint_events_zero_copy(tmp_path):
+    from Espalier.SCARLikelihood import BoundarySCAR
+
+    # Single child lineage s0 with 3 distinct recombination timestamps (6 recombinant nodes -> 3 events).
+    tables = tskit.TableCollection(400.0)
+    s0 = tables.nodes.add_row(flags=tskit.NODE_IS_SAMPLE, time=0.0)
+    r1a = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=1.0)
+    r1b = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=1.0)
+    r2a = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=2.0)
+    r2b = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=2.0)
+    r3a = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=3.0)
+    r3b = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=3.0)
+    root = tables.nodes.add_row(flags=0, time=5.0)
+
+    tables.edges.add_row(0.0, 100.0, r1a, s0)
+    tables.edges.add_row(100.0, 200.0, r1b, s0)
+    tables.edges.add_row(200.0, 300.0, r2a, s0)
+    tables.edges.add_row(300.0, 400.0, r2b, s0)
+    tables.edges.add_row(0.0, 100.0, r3a, r1a)
+    tables.edges.add_row(100.0, 200.0, r3b, r1b)
+    for left, right, child in (
+        (0.0, 100.0, r3a),
+        (100.0, 200.0, r3b),
+        (200.0, 300.0, r2a),
+        (300.0, 400.0, r2b),
+    ):
+        tables.edges.add_row(left, right, root, child)
+    tables.sort()
+    real_ts = tables.tree_sequence()
+
+    class _StrictZeroCopyProxy:
+        def __init__(self, ts):
+            self._ts = ts
+            self.nodes_time = ts.nodes_time
+            self.nodes_flags = ts.nodes_flags
+            self.nodes_population = ts.nodes_population
+            self.edges_parent = ts.edges_parent
+            self.edges_child = ts.edges_child
+            self.edges_left = ts.edges_left
+            self.edges_right = ts.edges_right
+            self.num_trees = ts.num_trees
+
+        @property
+        def tables(self):
+            raise AssertionError("Zero-copy path must not access ts.tables")
+
+        def breakpoints(self):
+            return self._ts.breakpoints()
+
+        def trees(self):
+            return self._ts.trees()
+
+    # Do NOT monkeypatch summarize_recombination_events: verify end-to-end zero-copy agreement.
+    info = RunArgAnalysis.extract_recombination_info(
+        _StrictZeroCopyProxy(real_ts),
+        [str(tmp_path / f"seg{i}.fasta") for i in range(1, 5)],
+        str(tmp_path),
+    )
+    assert info["n_recomb_events"] == 3
+    assert info["n_recomb_nodes"] == 6
+    assert info["unpaired_recomb_node_count"] == 0
+    assert len(info["structural_recombination_events"]) == 3
+
+    bscar = BoundarySCAR(0.1, [[0]], 1.0, 400, [100, 200, 300], bounds=(0.0, 10.0))
+    bscar.opt_MLE(real_ts)
+    assert bscar.last_likelihood_diagnostics["observed_recombination_events"] == info["n_recomb_events"]
+
+    summary_text = (tmp_path / "recombination_summary.txt").read_text()
+    assert "Total recombination events: 3" in summary_text
+    assert summary_text.count("parents=[") == 3
+
+
+def _build_deep_ladder_tree(depth: int, namespace: dendropy.TaxonNamespace, swap_top: bool = False):
+    tree = dendropy.Tree(taxon_namespace=namespace)
+    tree.is_rooted = True
+    cur = tree.seed_node
+    labels = [f"T{i:03d}" for i in range(depth)]
+    if swap_top:
+        labels[0], labels[2] = labels[2], labels[0]
+    for idx in range(depth - 1):
+        leaf = cur.new_child(taxon=namespace.get_taxon(labels[idx]), edge_length=0.05)
+        nxt = cur.new_child(edge_length=0.05)
+        cur = nxt
+    cur.taxon = namespace.get_taxon(labels[-1])
+    return tree
+
+
+def test_depth_300_ladder_tree_avoids_recursion_error_in_raxml_sprtester_and_canonical_exposure(tmp_path):
+    ns = dendropy.TaxonNamespace([f"T{i:03d}" for i in range(300)])
+    deep_ref = _build_deep_ladder_tree(300, ns, swap_top=False)
+    deep_alt = _build_deep_ladder_tree(300, ns, swap_top=True)
+
+    # Confirm stdlib deepcopy / DendroPy clone(depth=2) would indeed crash at this depth.
+    with pytest.raises(RecursionError):
+        deep_ref.clone(depth=2)
+
+    # 1. RAxML serialize_tree_for_raxml on a depth-300 tree with a unifurcation.
+    first_internal = [ch for ch in deep_ref.seed_node.child_nodes() if not ch.is_leaf()][0]
+    deep_ref.seed_node.remove_child(first_internal)
+    uni = deep_ref.seed_node.new_child(edge_length=0.02)
+    uni.add_child(first_internal)
+
+    nwk = RAxMLModule.serialize_tree_for_raxml(deep_ref)
+    assert "T000" in nwk and "T299" in nwk
+    # Original tree was not mutated (unifurcation still present).
+    assert any(len(nd.child_nodes()) == 1 for nd in deep_ref.postorder_internal_node_iter())
+
+    # Restore clean bifurcating tree for MAF / SPRTester / canonical exposure checks.
+    deep_ref.suppress_unifurcations(update_bipartitions=False)
+
+    # 2. SPRTester on depth-300 ladder pair with mocked RAxML.
+    class _StubRAxML:
+        def get_tree_likelihood(self, tree_file, seq_file, **kwargs):
+            return -100.0
+
+    maf = MAF.get_maf_4cut(deep_ref, deep_alt)
+    assert len(maf) >= 2
+    tester = SPRTester(_StubRAxML(), temp_dir=str(tmp_path / "spr_deep"))
+    df = tester(deep_ref, str(tmp_path / "s1.fa"), deep_alt, str(tmp_path / "s2.fa"), maf)
+    assert len(df) == len(maf) - 1
+
+    # 3. _canonical_exposure_treesequence on depth-300 clean tree path.
+    canonical_ts = RunArgAnalysis._canonical_exposure_treesequence(
+        [deep_ref, deep_alt], [(0, 100), (100, 200)], tree_units="substitutions"
+    )
+    assert canonical_ts is not None
+    assert canonical_ts.num_samples == 300
+    assert canonical_ts.time_units == "uncalibrated"

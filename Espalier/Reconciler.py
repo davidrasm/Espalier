@@ -165,7 +165,9 @@ class Reconciler(object):
         self.batch_scoring = bool(kwargs.get('batch_scoring', True))
         self.cache_max_entries = max(0, int(kwargs.get('cache_max_entries', 4096)))
         self.max_batch_trees = kwargs.get('max_batch_trees', None)
-        self.tree_units = normalize_tree_units(kwargs.get('tree_units', TREE_UNITS_SUBSTITUTIONS))
+        raw_tree_units = kwargs.get('tree_units', TREE_UNITS_SUBSTITUTIONS)
+        self.tree_units = normalize_tree_units(raw_tree_units)
+        self._raw_tree_units = raw_tree_units if raw_tree_units is not None else TREE_UNITS_SUBSTITUTIONS
         self.clock_rate = kwargs.get('clock_rate', None)
         self._active_branch_scale = 1.0
         self._sequence_file_cache = {}

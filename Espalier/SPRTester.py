@@ -17,6 +17,7 @@ import tempfile
 import pandas as pd
 from scipy.stats import chi2
 
+from Espalier import TreeOps
 from Espalier.Reconciler import attach_subtree, find_attachment_edge
 from Espalier.TreeTime import (
     TREE_UNITS_DATED,
@@ -144,8 +145,8 @@ class SPRTester(object):
                 logging.debug("Testing MAF subtree %s: %s", V_idx, subtree_str.strip())
 
                 # Create trees for alt and ref onto which we'll regraft V
-                R_ref = maf_ordered[0].clone(depth=2)
-                R_alt = maf_ordered[0].clone(depth=2)
+                R_ref = TreeOps.clone_tree(maf_ordered[0])
+                R_alt = TreeOps.clone_tree(maf_ordered[0])
 
                 # Regraft all subtrees U in MAF onto R_ref and R_alt
                 for U_idx in range(1, subtree_count):
@@ -159,7 +160,7 @@ class SPRTester(object):
                         attachment_edge_alt = find_attachment_edge(R_alt, ref_tree, U)
 
                         logging.debug("Attaching subtrees")
-                        U_clone = U.clone(depth=2)
+                        U_clone = TreeOps.clone_tree(U)
                         R_ref = attach_subtree(
                             R_ref,
                             U_clone,
@@ -168,7 +169,7 @@ class SPRTester(object):
                             midpoint=False,
                             tree_units=active_tree_units,
                         )
-                        U_clone = U.clone(depth=2)
+                        U_clone = TreeOps.clone_tree(U)
                         R_alt = attach_subtree(
                             R_alt,
                             U_clone,
@@ -185,7 +186,7 @@ class SPRTester(object):
 
                         # Attach subtree U to R_ref and R_alt along its native guide tree
                         logging.debug("Attaching subtrees")
-                        U_clone = U.clone(depth=2)
+                        U_clone = TreeOps.clone_tree(U)
                         R_ref = attach_subtree(
                             R_ref,
                             U_clone,
@@ -194,7 +195,7 @@ class SPRTester(object):
                             midpoint=False,
                             tree_units=active_tree_units,
                         )
-                        U_clone = U.clone(depth=2)
+                        U_clone = TreeOps.clone_tree(U)
                         R_alt = attach_subtree(
                             R_alt,
                             U_clone,

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import dendropy
-from Espalier import MAF
+from Espalier import MAF, TreeOps
 
 try:
     import pyvolve
@@ -421,7 +421,7 @@ def _find_node_with_taxa(tree: dendropy.Tree, taxa: Sequence[str]) -> dendropy.N
 
 
 def _tree_spr_distance(reference_tree: dendropy.Tree, reassorted_tree: dendropy.Tree) -> int:
-    return int(MAF.get_spr_dist(reference_tree.clone(depth=2), reassorted_tree.clone(depth=2)))
+    return int(MAF.get_spr_dist(TreeOps.clone_tree(reference_tree), TreeOps.clone_tree(reassorted_tree)))
 
 
 def _apply_subtree_move(
@@ -495,9 +495,9 @@ def simulate_empirical_reassortment(
     max_realization_attempts = 100
     last_observed_spr = None
     for _ in range(max_realization_attempts):
-        reference_tree = base_reference_tree.clone(depth=2)
-        reassorted_tree = base_reference_tree.clone(depth=2)
-        planning_tree = base_reference_tree.clone(depth=2)
+        reference_tree = TreeOps.clone_tree(base_reference_tree)
+        reassorted_tree = TreeOps.clone_tree(base_reference_tree)
+        planning_tree = TreeOps.clone_tree(base_reference_tree)
         planned_events = _plan_empirical_reassortment_events(
             planning_tree,
             num_reassortments=num_reassortments,

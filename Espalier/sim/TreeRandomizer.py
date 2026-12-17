@@ -12,7 +12,7 @@
 ##
 ############################
 
-from Espalier.TreeOps import extract_subtree
+from Espalier.TreeOps import clone_tree, extract_subtree
 import dendropy
 import msprime
 import random
@@ -23,7 +23,7 @@ def random_SPR(tree,exclude_root_children=False,plot=False):
         Randomize topology of tree by random subtree prune regraft moves
     """
     
-    tr = tree.clone(depth=2) #Deep copy tree
+    tr = clone_tree(tree) #Deep copy tree
     tr.calc_node_ages(ultrametricity_precision=False)
     edge_list = tr.edges()
     root_edge = tr.seed_node.edge

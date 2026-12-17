@@ -72,7 +72,10 @@ class ARGBuilder(object):
         self.seed = kwargs.get('seed', Utils.DEFAULT_SEED)
         self.rng = Utils.resolve_rng(self.seed)
         default_units = getattr(reconciler, 'tree_units', TREE_UNITS_SUBSTITUTIONS)
-        self.tree_units = normalize_tree_units(kwargs.get('tree_units', default_units))
+        default_raw_units = getattr(reconciler, '_raw_tree_units', default_units)
+        raw_tree_units = kwargs.get('tree_units', default_raw_units)
+        self.tree_units = normalize_tree_units(raw_tree_units)
+        self.raw_tree_units = raw_tree_units if raw_tree_units is not None else TREE_UNITS_SUBSTITUTIONS
         self.clock_rate = kwargs.get('clock_rate', getattr(reconciler, 'clock_rate', None))
         self.last_clean_tree_path = None
         self._trellis_cache = None
@@ -236,7 +239,15 @@ class ARGBuilder(object):
         return_tree_path = kwargs.get('return_tree_path', False)
         return_diagnostics = kwargs.get('return_diagnostics', False)
         reuse_trellis = bool(kwargs.get('reuse_trellis', True))
-        tree_units = normalize_tree_units(kwargs.get('tree_units', self.tree_units))
+        raw_tree_units = kwargs.get('tree_units', None)
+        if raw_tree_units is None:
+            raw_attr = getattr(self, 'raw_tree_units', self.tree_units)
+            if normalize_tree_units(raw_attr) == normalize_tree_units(self.tree_units):
+                raw_tree_units = raw_attr
+            else:
+                raw_tree_units = self.tree_units
+        tree_units = normalize_tree_units(raw_tree_units)
+        converter_tree_units = raw_tree_units if raw_tree_units is not None else tree_units
         ts_converter = kwargs.get('ts_converter', None)
         ts_converter_name = kwargs.get('ts_converter_name', None)
         _default_modern = False
@@ -359,12 +370,12 @@ class ARGBuilder(object):
                     # Convert tree path with recombination nodes to tskit TreeSequence
                     if _default_modern or ts_converter is Dendro2TSConverter.convert:
                         converter_result = ts_converter(
-                            tree_path, tree_intervals, tree_units=tree_units
+                            tree_path, tree_intervals, tree_units=converter_tree_units
                         )
                     else:
                         try:
                             converter_result = ts_converter(
-                                tree_path, tree_intervals, tree_units=tree_units
+                                tree_path, tree_intervals, tree_units=converter_tree_units
                             )
                         except TypeError:
                             converter_result = ts_converter(tree_path, tree_intervals)

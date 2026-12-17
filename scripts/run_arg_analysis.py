@@ -52,7 +52,7 @@ from Espalier.RAxML import RAxMLRunner, serialize_tree_for_raxml
 from Espalier.ReassortmentEvents import cluster_reassortment_events
 from Espalier.SCARLikelihood import BoundarySCAR, SCAR
 from Espalier.TreeTime import estimate_tree_clock_scale
-from Espalier import Utils
+from Espalier import TreeOps, Utils
 from Espalier.ARGNodeTypes import RECOMBINANT_FLAG, summarize_recombination_events
 from Espalier.AnalysisUtils import write_json
 
@@ -297,7 +297,7 @@ def _canonical_exposure_treesequence(clean_tree_path, tree_intervals, tree_units
     from Espalier.ARGBuilder import add_path_rec_nodes
     from Espalier.ModernDendro2TSConverter import convert as modern_convert
 
-    path = [tree.clone(depth=2) for tree in clean_tree_path]
+    path = [TreeOps.clone_tree(tree) for tree in clean_tree_path]
     path, _ = add_path_rec_nodes(path, time_placement="midpoint", tree_units=tree_units)
     try:
         converter_result = modern_convert(path, tree_intervals, tree_units=tree_units)
@@ -342,7 +342,10 @@ def apply_order_invariant_rate_estimate(
 
     exposure_ts = ts
     clean_tree_path = getattr(argb, "last_clean_tree_path", None) if argb is not None else None
-    tree_units = getattr(argb, "tree_units", TREE_TIME_UNIT_DIVERGENCE) if argb is not None else TREE_TIME_UNIT_DIVERGENCE
+    tree_units = (
+        getattr(argb, "raw_tree_units", None)
+        or getattr(argb, "tree_units", TREE_TIME_UNIT_DIVERGENCE)
+    ) if argb is not None else TREE_TIME_UNIT_DIVERGENCE
     if clean_tree_path and tree_intervals:
         canonical_ts = _canonical_exposure_treesequence(clean_tree_path, tree_intervals, tree_units=tree_units)
         if canonical_ts is not None:
