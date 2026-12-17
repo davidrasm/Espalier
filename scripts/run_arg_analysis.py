@@ -28,6 +28,7 @@ Author: Generated for Espalier analysis
 import os
 import shutil
 import sys
+import tempfile
 import argparse
 import datetime
 import logging
@@ -47,9 +48,10 @@ from Espalier.Reassortment import (
     prepare_analysis_inputs,
 )
 from Espalier.Reconciler import Reconciler
-from Espalier.RAxML import RAxMLRunner
+from Espalier.RAxML import RAxMLRunner, serialize_tree_for_raxml
 from Espalier.ReassortmentEvents import cluster_reassortment_events
 from Espalier.SCARLikelihood import BoundarySCAR, SCAR
+from Espalier.TreeTime import estimate_tree_clock_scale
 from Espalier import Utils
 from Espalier.ARGNodeTypes import RECOMBINANT_FLAG, summarize_recombination_events
 from Espalier.AnalysisUtils import write_json
@@ -846,6 +848,14 @@ Examples:
                         help='Path to raxml-ng executable (default: raxml-ng)')
     parser.add_argument('--raxml-threads', type=int, default=1,
                         help='Threads for raxml-ng during ML tree search and likelihood calls (default: 1)')
+    parser.add_argument('--model', type=str, default='auto',
+                        help='Substitution model passed to RAxML-NG for likelihood evaluation '
+                             '(default: "auto", which fits GTR+G once on the consensus reference tree '
+                             'and concatenated alignment with fixed branches; pass a RAxML-NG model string '
+                             'such as "JC" or "GTR{1.0/1.0/1.0/1.0/1.0/1.0}" to skip automatic model fitting)')
+    parser.add_argument('--skip-tree-inference', action='store_true',
+                        help='Require pre-computed trees for every alignment and fail fast if any are '
+                             'missing instead of running RAxML-NG tree inference')
     parser.add_argument('--skip-em', action='store_true',
                         help='Skip EM estimation, only run basic ARG reconstruction')
     parser.add_argument('--use-modern-converter', action='store_true', default=True,
@@ -890,7 +900,127 @@ Examples:
     return parser.parse_args()
 
 
-def _discover_inputs(alignment_dir, tree_dir):
+def _warn_alignment_order_and_overlaps(seq_files, max_scan_taxa=20, max_shared_taxa=5, min_overlap_bp=20):
+    """Emit lightweight startup warnings for ASCII case-order inversions or overlapping/nested CDSs."""
+    basenames = [os.path.basename(sf) for sf in seq_files]
+    case_insensitive = sorted(basenames, key=lambda name: (name.lower(), name))
+    if basenames != case_insensitive:
+        logger.warning(
+            "Alignment filenames sort differently under ASCII vs case-insensitive order "
+            "(ASCII: %s; case-insensitive: %s). Verify that segment order matches the "
+            "intended 5'->3' genome order.",
+            basenames,
+            case_insensitive,
+        )
+
+    if len(seq_files) < 2:
+        return
+
+    from Bio import SeqIO
+
+    sampled = []
+    for sf in seq_files:
+        seqs = {}
+        try:
+            with open(sf, "r") as handle:
+                for idx, record in enumerate(SeqIO.parse(handle, "fasta")):
+                    if idx >= max_scan_taxa:
+                        break
+                    ungapped = str(record.seq).replace("-", "").upper()
+                    seqs[record.id.strip()] = ungapped
+        except OSError:
+            seqs = {}
+        sampled.append(seqs)
+
+    for i in range(len(seq_files)):
+        seqs_i = sampled[i]
+        if not seqs_i:
+            continue
+        for j in range(i + 1, len(seq_files)):
+            seqs_j = sampled[j]
+            if not seqs_j:
+                continue
+            shared = [tid for tid in seqs_i if tid in seqs_j][:max_shared_taxa]
+            if not shared:
+                continue
+            pairs = [(seqs_i[tid], seqs_j[tid]) for tid in shared]
+            if any(min(len(a), len(b)) < min_overlap_bp for a, b in pairs):
+                continue
+
+            name_i, name_j = basenames[i], basenames[j]
+            if all(a == b for a, b in pairs):
+                logger.warning(
+                    "Alignments '%s' and '%s' have identical ungapped sequences across %d sampled "
+                    "shared taxa; check for duplicated segments double-counting genome length.",
+                    name_i,
+                    name_j,
+                    len(shared),
+                )
+            elif all(len(a) < len(b) and a in b for a, b in pairs):
+                rel = "an exact prefix" if all(b.startswith(a) for a, b in pairs) else "an exact substring"
+                logger.warning(
+                    "Alignment '%s' is %s of '%s' across %d sampled shared taxa; overlapping CDS "
+                    "alignments double-count genome length and inject spurious recombination boundaries.",
+                    name_i,
+                    rel,
+                    name_j,
+                    len(shared),
+                )
+            elif all(len(b) < len(a) and b in a for a, b in pairs):
+                rel = "an exact prefix" if all(a.startswith(b) for a, b in pairs) else "an exact substring"
+                logger.warning(
+                    "Alignment '%s' is %s of '%s' across %d sampled shared taxa; overlapping CDS "
+                    "alignments double-count genome length and inject spurious recombination boundaries.",
+                    name_j,
+                    rel,
+                    name_i,
+                    len(shared),
+                )
+
+
+def fit_substitution_model(
+    raxml,
+    ref,
+    seq_files,
+    temp_dir,
+    tree_time_unit=TREE_TIME_UNIT_DIVERGENCE,
+    clock_rate=None,
+):
+    """Fit GTR+G once on the consensus reference tree and concatenated alignment."""
+    if len(ref) < 4:
+        logger.info("Skipping automatic GTR+G fitting (<4 taxa); keeping model %s", raxml.model)
+        return raxml.model
+
+    os.makedirs(temp_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="model-fit-", dir=temp_dir) as workdir:
+        concat_file = os.path.join(workdir, "concat_for_model_fit.fasta")
+        Utils.concate_aligns(seq_files, concat_file)
+
+        branch_scale = 1.0
+        unit = normalize_cli_tree_time_unit(tree_time_unit)
+        if unit != TREE_TIME_UNIT_DIVERGENCE:
+            if clock_rate is not None and float(clock_rate) > 0.0:
+                branch_scale = float(clock_rate)
+            else:
+                from Bio import SeqIO
+
+                with open(concat_file, "r") as handle:
+                    seq_dict = {rec.id.strip(): str(rec.seq) for rec in SeqIO.parse(handle, "fasta")}
+                branch_scale = estimate_tree_clock_scale(ref, seq_dict)
+
+        ref_fit_file = os.path.join(workdir, "ref_for_model_fit.tre")
+        with open(ref_fit_file, "w") as handle:
+            handle.write(serialize_tree_for_raxml(ref, branch_scale=branch_scale))
+
+        fitted_model = raxml.get_best_model(
+            ref_fit_file, concat_file, opt_branches=False, model="GTR+G"
+        )
+        raxml.model = fitted_model
+        logger.info("  Fitted substitution model (GTR+G): %s", fitted_model)
+        return fitted_model
+
+
+def _discover_inputs(alignment_dir, tree_dir, skip_tree_inference=False):
     raw_seq_files = sorted(
         os.path.join(alignment_dir, f)
         for f in os.listdir(alignment_dir)
@@ -904,26 +1034,29 @@ def _discover_inputs(alignment_dir, tree_dir):
         logger.info(f"  - {os.path.basename(sf)}")
 
     precomputed_trees = []
-    use_precomputed = True
-    if os.path.isdir(tree_dir):
-        for sf in raw_seq_files:
-            tree_file = find_matching_tree(sf, tree_dir)
-            if tree_file:
-                precomputed_trees.append(tree_file)
-            else:
-                use_precomputed = False
-                logger.warning(f"No matching tree found for: {os.path.basename(sf)}")
-                break
-    else:
-        use_precomputed = False
+    missing_trees = []
+    for sf in raw_seq_files:
+        tree_file = find_matching_tree(sf, tree_dir)
+        if tree_file:
+            precomputed_trees.append(tree_file)
+        else:
+            missing_trees.append(os.path.basename(sf))
 
-    if use_precomputed and len(precomputed_trees) == len(raw_seq_files):
-        logger.info(f"\nUsing pre-computed trees from {tree_dir}")
-        for tf in precomputed_trees:
-            logger.info(f"  - {os.path.basename(tf)}")
-        return raw_seq_files, precomputed_trees
+    if missing_trees:
+        if skip_tree_inference:
+            missing_list = ", ".join(missing_trees)
+            raise FileNotFoundError(
+                f"--skip-tree-inference was set, but no matching pre-computed tree was found "
+                f"in {tree_dir} for {len(missing_trees)} alignment(s): {missing_list}"
+            )
+        for missing_name in missing_trees:
+            logger.warning(f"No matching tree found for: {missing_name}")
+        return raw_seq_files, None
 
-    return raw_seq_files, None
+    logger.info(f"\nUsing pre-computed trees from {tree_dir}")
+    for tf in precomputed_trees:
+        logger.info(f"  - {os.path.basename(tf)}")
+    return raw_seq_files, precomputed_trees
 
 
 def _build_scar_model(
@@ -1031,6 +1164,7 @@ def _finalize_and_write_diagnostics(
             "boundary_positions": boundary_positions,
             "n_recomb_events": int(n_recomb),
             "has_treesequence": ts is not None,
+            "substitution_model_setting": args.model,
         }
     )
     diagnostics_path = write_inference_diagnostics(output_dir, em_diagnostics)
@@ -1098,7 +1232,10 @@ def main():
     logger.info(f"Tree directory: {TREE_DIR}")
 
     try:
-        raw_seq_files, raw_tree_files = _discover_inputs(ALIGNMENT_DIR, TREE_DIR)
+        raw_seq_files, raw_tree_files = _discover_inputs(
+            ALIGNMENT_DIR, TREE_DIR, skip_tree_inference=args.skip_tree_inference
+        )
+        _warn_alignment_order_and_overlaps(raw_seq_files)
 
         prepared_inputs = prepare_analysis_inputs(
             raw_seq_files,
@@ -1143,7 +1280,10 @@ def main():
 
         # Initialize Espalier components
         logger.info("\nInitializing Espalier components...")
-        raxml = RAxMLRunner(raxml_path=RAXML_PATH, temp_dir=temp_dir, threads=RAXML_THREADS)
+        raxml_kwargs = {"raxml_path": RAXML_PATH, "temp_dir": temp_dir, "threads": RAXML_THREADS}
+        if args.model.strip().lower() != "auto":
+            raxml_kwargs["model"] = args.model.strip()
+        raxml = RAxMLRunner(**raxml_kwargs)
         raxml_clock_rate = None
         if TREE_TIME_UNIT == TREE_TIME_UNIT_TIME and args.clock_rate is not None:
             raxml_clock_rate = float(args.clock_rate)
@@ -1153,6 +1293,17 @@ def main():
             and args.clock_rate is not None
         ):
             raxml_clock_rate = annual_rate_to_generation_rate(args.clock_rate, args.generation_time_days)
+        if args.model.strip().lower() == "auto":
+            fit_substitution_model(
+                raxml,
+                ref,
+                seq_files,
+                temp_dir,
+                tree_time_unit=TREE_TIME_UNIT,
+                clock_rate=raxml_clock_rate,
+            )
+        else:
+            logger.info("  Using explicit substitution model: %s", raxml.model)
         reconciler = Reconciler(
             raxml,
             lower_bound_ratio=LOWER_BOUND_RATIO,
@@ -1285,6 +1436,7 @@ def main():
                     em_diagnostics = dict(em_diagnostics)
                 em_diagnostics["em_error"] = em_error
 
+        em_diagnostics["substitution_model"] = raxml.model
         _finalize_and_write_diagnostics(
             output_dir=output_dir,
             args=args,

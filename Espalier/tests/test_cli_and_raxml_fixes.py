@@ -22,6 +22,7 @@ from Espalier import RAxML as RAxMLModule
 from Espalier import SPRTester as SPRTesterModule
 from Espalier import espalier as espalier_cli
 from Espalier.RAxML import RAxMLRunner
+from Espalier.Reassortment import find_matching_tree
 from Espalier.Reconciler import ReconciledTree
 from Espalier.SPRTester import SPRTester
 from Espalier.tests.conftest import REPO_ROOT, has_raxml
@@ -227,6 +228,7 @@ def test_raxml_preserves_monkeypatch_sentinels_and_default_precision():
     assert RAxMLModule._ORIG_GET_TREE_LIKELIHOOD is RAxMLRunner.get_tree_likelihood
     runner = RAxMLRunner()
     assert runner.precision == 6
+    assert runner.model == "GTR{1.0/1.0/1.0/1.0/1.0/1.0}"
 
 
 @pytest.mark.requires_raxml
@@ -257,6 +259,15 @@ def test_raxml_handles_spaces_and_parentheses_in_paths(tmp_path):
 
     best_model = runner.get_best_model(str(tre), str(aln))
     assert best_model.startswith("GTR{")
+    assert "+G4" in best_model
+
+    # Verify the fitted GTR+G string works cleanly with --sitelh --opt-branches off --opt-model off.
+    fitted_runner = RAxMLRunner(temp_dir=str(temp_dir), model=best_model)
+    fitted_sites = fitted_runner.get_site_likelihoods(str(tre), str(aln))
+    fitted_total = fitted_runner.get_tree_likelihood(str(tre), str(aln))
+    assert fitted_sites.shape == (100,)
+    assert np.isfinite(fitted_sites).all()
+    assert fitted_total == pytest.approx(float(np.sum(fitted_sites)), abs=0.01)
 
     out_tre = weird_dir / "out (searched) tree.tre"
     runner.get_raxml_tree(str(aln), str(out_tre), root=True)
@@ -554,6 +565,158 @@ def test_run_arg_analysis_resolves_cwd_relative_dirs_and_missing_tree_dir(tmp_pa
     assert precomputed is None
 
 
+def test_find_matching_tree_guards_missing_dir_supports_ml_suffix_and_avoids_prefix_collisions(tmp_path):
+    # Missing or empty tree_dir returns None without FileNotFoundError.
+    assert find_matching_tree("seg1.fasta", str(tmp_path / "does_not_exist")) is None
+    assert find_matching_tree("seg1.fasta", "") is None
+    assert find_matching_tree("seg1.fasta", None) is None
+
+    tree_dir = tmp_path / "trees"
+    tree_dir.mkdir()
+    (tree_dir / "seg10_ML.tre").write_text("(A:1,B:1);\n")
+    (tree_dir / "seg1a.tre").write_text("(A:1,B:1);\n")
+    (tree_dir / "BCoV_CDS2_QEG03790alignment_ML.tre").write_text("(A:1,B:1);\n")
+    (tree_dir / "flu.2024.NA_ML.tre").write_text("(A:1,B:1);\n")
+
+    # seg1.fasta must NOT collide with seg10_ML.tre or seg1a.tre.
+    assert find_matching_tree("seg1.fasta", str(tree_dir)) is None
+    # seg10.fasta matches seg10_ML.tre explicitly.
+    assert Path(find_matching_tree("seg10.fasta", str(tree_dir))).name == "seg10_ML.tre"
+    # Mia's BCoV *_ML.tre naming matches directly.
+    assert (
+        Path(find_matching_tree("BCoV_CDS2_QEG03790alignment.fasta", str(tree_dir))).name
+        == "BCoV_CDS2_QEG03790alignment_ML.tre"
+    )
+    # Dotted stems must not collide on the first dot prefix.
+    assert find_matching_tree("flu.2024.HA.fasta", str(tree_dir)) is None
+    assert Path(find_matching_tree("flu.2024.NA.fasta", str(tree_dir))).name == "flu.2024.NA_ML.tre"
+
+    # Delimiter-bounded prefix fallback still matches seg1-rooted.tre once present.
+    (tree_dir / "seg1-rooted.tre").write_text("(A:1,B:1);\n")
+    assert Path(find_matching_tree("seg1.fasta", str(tree_dir))).name == "seg1-rooted.tre"
+
+
+def test_run_arg_analysis_skip_tree_inference_fails_fast_listing_missing_trees(tmp_path, monkeypatch):
+    aln_dir = tmp_path / "alignments"
+    tree_dir = tmp_path / "trees"
+    aln_dir.mkdir()
+    tree_dir.mkdir()
+    (aln_dir / "seg1.fasta").write_text(">A\nACGT\n>B\nACGT\n")
+    (aln_dir / "seg2.fasta").write_text(">A\nTGCA\n>B\nTGCA\n")
+    (aln_dir / "seg3.fasta").write_text(">A\nGGCC\n>B\nGGCC\n")
+    (tree_dir / "seg1_ML.tre").write_text("(A:0.1,B:0.1);\n")
+
+    infer_called = []
+    monkeypatch.setattr(RunArgAnalysis, "infer_ml_trees", lambda *a, **kw: infer_called.append(True))
+
+    with pytest.raises(FileNotFoundError, match=r"seg2\.fasta.*seg3\.fasta"):
+        RunArgAnalysis._discover_inputs(str(aln_dir), str(tree_dir), skip_tree_inference=True)
+    assert infer_called == []
+
+    # Also test via CLI subprocess that --skip-tree-inference exits non-zero without invoking RAxML.
+    script_path = REPO_ROOT / "scripts" / "run_arg_analysis.py"
+    out_base = tmp_path / "out_skip_infer"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--alignments", str(aln_dir),
+            "--trees", str(tree_dir),
+            "--output", str(out_base),
+            "--skip-tree-inference",
+            "--raxml-path", "/nonexistent/raxml-ng",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode != 0
+    assert "seg2.fasta" in completed.stderr
+    assert "seg3.fasta" in completed.stderr
+
+
+def test_run_arg_analysis_startup_warnings_for_case_order_and_overlapping_cds(tmp_path, caplog):
+    aln_dir = tmp_path / "bcov_like"
+    aln_dir.mkdir()
+
+    # Exact prefix (ORF1a inside ORF1ab), exact substring (I inside N), and ASCII case-order inversion.
+    orf1a_a = "ACGT" * 15  # 60 bp
+    orf1ab_a = orf1a_a + "GGTTCCAA" * 5  # 100 bp (ORF1a is exact prefix)
+    orf1a_b = "ACGA" * 15
+    orf1ab_b = orf1a_b + "GGTTCCAT" * 5
+
+    i_gene_a = "TTAACCGG" * 5  # 40 bp
+    n_gene_a = "ACACACACAC" + i_gene_a + "GTGTGTGTGT"  # 60 bp (I is exact substring)
+    i_gene_b = "TTAACCGA" * 5
+    n_gene_b = "ACACACACAT" + i_gene_b + "GTGTGTGTGA"
+
+    he_a = "CCCCCCCCCCGGGGGGGGGGAAAAAAAAAA"  # 30 bp distinct
+    he_b = "CCCCCCCCCCGGGGGGGGGGTTTTTTTTTT"
+
+    f_he = aln_dir / "BCOV_CDS_QEG03793.fasta"  # uppercase BCOV sorts before BCoV under ASCII!
+    f_orf1a = aln_dir / "BCoV_CDS1_QEG03791.fasta"
+    f_orf1ab = aln_dir / "BCoV_CDS2_QEG03790.fasta"
+    f_n = aln_dir / "BCoV_CDS_QEG03798.fasta"
+    f_i = aln_dir / "BCoV_CDS_QEG03799.fasta"
+
+    f_he.write_text(f">t1\n{he_a}\n>t2\n{he_b}\n")
+    f_orf1a.write_text(f">t1\n{orf1a_a[:30]}--{orf1a_a[30:]}\n>t2\n{orf1a_b[:30]}--{orf1a_b[30:]}\n")
+    f_orf1ab.write_text(f">t1\n{orf1ab_a}\n>t2\n{orf1ab_b}\n")
+    f_n.write_text(f">t1\n{n_gene_a}\n>t2\n{n_gene_b}\n")
+    f_i.write_text(f">t1\n{i_gene_a}\n>t2\n{i_gene_b}\n")
+
+    seq_files = sorted(str(p) for p in aln_dir.iterdir())
+    with caplog.at_level(logging.WARNING):
+        RunArgAnalysis._warn_alignment_order_and_overlaps(seq_files)
+
+    warnings = "\n".join(rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING)
+    assert "ASCII vs case-insensitive order" in warnings
+    assert "exact prefix" in warnings
+    assert "BCoV_CDS1_QEG03791.fasta" in warnings
+    assert "exact substring" in warnings
+    assert "BCoV_CDS_QEG03799.fasta" in warnings
+
+    # Clean non-overlapping lowercase-consistent segments should emit zero warnings.
+    caplog.clear()
+    clean_dir = tmp_path / "clean_segs"
+    clean_dir.mkdir()
+    (clean_dir / "seg1.fasta").write_text(">t1\n" + "ACGT" * 10 + "\n>t2\n" + "ACGA" * 10 + "\n")
+    (clean_dir / "seg2.fasta").write_text(">t1\n" + "TTGG" * 10 + "\n>t2\n" + "TTGC" * 10 + "\n")
+    with caplog.at_level(logging.WARNING):
+        RunArgAnalysis._warn_alignment_order_and_overlaps(
+            [str(clean_dir / "seg1.fasta"), str(clean_dir / "seg2.fasta")]
+        )
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+
+def test_run_arg_analysis_explicit_model_skips_auto_fit(tmp_path, monkeypatch):
+    aln_dir, tree_dir = _write_synthetic_two_segment_dataset(tmp_path / "data_explicit_model", dated=False)
+    out_base = tmp_path / "out_explicit_model"
+
+    fit_called = []
+    monkeypatch.setattr(RunArgAnalysis, "fit_substitution_model", lambda *a, **kw: fit_called.append(True))
+    monkeypatch.setattr(RunArgAnalysis, "reconstruct_arg_basic", lambda *a, **kw: ([], []))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_arg_analysis.py",
+            "--alignments", str(aln_dir),
+            "--trees", str(tree_dir),
+            "--output", str(out_base),
+            "--analysis-mode", "recombination",
+            "--model", "JC",
+            "--skip-em",
+        ],
+    )
+
+    output_dir = Path(RunArgAnalysis.main())
+    assert fit_called == []
+    diagnostics = json.loads((output_dir / "em_diagnostics.json").read_text())
+    assert diagnostics["substitution_model"] == "JC"
+    assert diagnostics["substitution_model_setting"] == "JC"
+
+
 def test_map_recombinations_to_segments_reuses_segment_lengths_without_reparsing():
     # Nonexistent FASTA paths prove segment_lengths are reused without opening files.
     boundaries, names = RunArgAnalysis.map_recombinations_to_segments(
@@ -678,6 +841,9 @@ def test_run_arg_analysis_e2e_recombination_mode_substitutions_and_keep_temp(tmp
     assert diagnostics["estimated_rate_per_year"] is None
     assert diagnostics["generation_time_days"] is None
     assert diagnostics["has_treesequence"] is True
+    assert diagnostics["substitution_model_setting"] == "auto"
+    assert diagnostics["substitution_model"].startswith("GTR{")
+    assert "+G4" in diagnostics["substitution_model"]
     assert np.isfinite(diagnostics["estimated_rate"])
     assert diagnostics["segment_lengths"] == [90, 90]
 
@@ -741,6 +907,9 @@ def test_run_arg_analysis_e2e_recombination_mode_dated(tmp_path):
     assert diagnostics["estimated_rate_display_units"] == "per site per year"
     assert diagnostics["generation_time_days"] is None
     assert diagnostics["estimated_rate_per_year"] == pytest.approx(diagnostics["estimated_rate"])
+    assert diagnostics["substitution_model_setting"] == "auto"
+    assert diagnostics["substitution_model"].startswith("GTR{")
+    assert "+G4" in diagnostics["substitution_model"]
     assert diagnostics["has_treesequence"] is True
 
     ts = tskit.load(str(output_dir / "arg_treesequence.trees"))
@@ -787,6 +956,7 @@ def test_run_arg_analysis_recombination_generations_does_not_apply_flu_annualiza
             "--analysis-mode", "recombination",
             "--tree-time-unit", "generations",
             "--generation-time-days", "3.0",
+            "--model", "JC",
             "--em-iters", "1",
         ],
     )
@@ -839,6 +1009,7 @@ def test_run_arg_analysis_ts_none_preserves_em_diagnostics_and_fails_nonzero(tmp
             "--output", str(out_base),
             "--analysis-mode", "recombination",
             "--tree-time-unit", "substitutions",
+            "--model", "JC",
             "--em-iters", "1",
         ],
     )
@@ -881,6 +1052,7 @@ def test_run_arg_analysis_em_exception_logs_traceback_does_not_write_initial_rat
             "--output", str(out_base),
             "--analysis-mode", "recombination",
             "--rec-rate", "0.0077",
+            "--model", "JC",
             "--em-iters", "1",
         ],
     )
@@ -925,6 +1097,7 @@ def test_run_arg_analysis_cli_subprocess_exits_nonzero_on_em_failure(tmp_path):
         f"    '--trees', {str(tree_dir)!r},\n"
         f"    '--output', {str(out_base)!r},\n"
         "    '--analysis-mode', 'recombination',\n"
+        "    '--model', 'JC',\n"
         "    '--em-iters', '1',\n"
         "]\n"
         f"runpy.run_path({str(script_path)!r}, run_name='__main__')\n"

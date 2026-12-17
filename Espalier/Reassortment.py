@@ -112,25 +112,68 @@ def _tree_label_aliases(label: str) -> List[str]:
     return aliases
 
 
+def _strip_alignment_suffix(filename: str) -> str:
+    for suffix in (".fasta.aln", ".fa.aln", ".fasta", ".aln", ".fa"):
+        if filename.endswith(suffix):
+            return filename[: -len(suffix)]
+    return os.path.splitext(filename)[0]
+
+
 def find_matching_tree(seq_file: str, tree_dir: str) -> Optional[str]:
+    if not tree_dir or not os.path.isdir(tree_dir):
+        return None
+
     base = os.path.basename(seq_file)
+    stem = _strip_alignment_suffix(base)
     patterns = [
-        base + ".tre",
-        base + ".rooted.tre",
-        base.replace(".fasta", ".tre").replace(".aln", ".tre"),
-        base.replace(".fasta", ".rooted.tre").replace(".aln", ".rooted.tre"),
+        f"{stem}_ML.tre",
+        f"{stem}.tre",
+        f"{stem}.rooted.tre",
+        f"{base}.tre",
+        f"{base}.rooted.tre",
+        f"{base}_ML.tre",
         base.replace("_aligned_common.fasta", "_tree_common_binary.tre"),
         base.replace("_aligned_common.fasta", "_tree_common.tre"),
     ]
+    if stem.endswith("_aligned_common"):
+        clean_stem = stem[: -len("_aligned_common")]
+        patterns.extend([
+            f"{clean_stem}_ML.tre",
+            f"{clean_stem}.tre",
+            f"{clean_stem}.rooted.tre",
+        ])
+
+    seen = set()
     for pattern in patterns:
+        if pattern in seen:
+            continue
+        seen.add(pattern)
         tree_file = os.path.join(tree_dir, pattern)
-        if os.path.exists(tree_file):
+        if os.path.isfile(tree_file):
             return tree_file
 
-    prefix = base.split(".")[0]
-    for candidate in sorted(os.listdir(tree_dir)):
-        if candidate.startswith(prefix) and candidate.endswith(".tre"):
-            return os.path.join(tree_dir, candidate)
+    # Delimiter-bounded prefix fallback using the alignment stem (without
+    # splitting on arbitrary dots inside the stem, so e.g. 'flu.2024.HA.fasta'
+    # cannot match 'flu.2024.NA_ML.tre' and 'seg1.fasta' cannot match 'seg10_ML.tre').
+    prefixes = [stem]
+    if stem.endswith("_aligned_common"):
+        clean_stem = stem[: -len("_aligned_common")]
+        if clean_stem and clean_stem not in prefixes:
+            prefixes.append(clean_stem)
+
+    candidates = sorted(os.listdir(tree_dir))
+    for prefix in prefixes:
+        for candidate in candidates:
+            if not candidate.endswith(".tre"):
+                continue
+            cand_stem = candidate[: -len(".tre")]
+            if cand_stem == prefix or (
+                cand_stem.startswith(prefix)
+                and cand_stem[len(prefix)] in ("_", "-", ".")
+            ):
+                tree_file = os.path.join(tree_dir, candidate)
+                if os.path.isfile(tree_file):
+                    return tree_file
 
     return None
 

@@ -114,11 +114,11 @@ class RAxMLRunner(object):
             logging.error("Execution of %r failed: %s", cmd, exc)
             raise RuntimeError(f"{label} failed to start: {exc}") from exc
 
-    def get_best_model(self,tree_file,seq_file,opt_branches=True):
+    def get_best_model(self,tree_file,seq_file,opt_branches=True,model='GTR+G'):
 
         '''
-            Get best fitting substitution model for sequnece alignment in seq_file given tree in tree_file
-            by optimizing model.
+            Get best fitting substitution model for sequence alignment in seq_file given tree in tree_file
+            by optimizing model parameters in RAxML-NG.
 
             Parameters:
                tree_file (str): input newick tree file
@@ -126,6 +126,7 @@ class RAxMLRunner(object):
                
             Optional keyword arguments:
                 opt_branches (boolean): RAxML will optimize branch lengths if True
+                model (str): substitution model specification to optimize (default: 'GTR+G')
 
             Returns:
                 model (str): best fitting model in RAxML string format
@@ -135,21 +136,22 @@ class RAxMLRunner(object):
         opt_branches_arg = 'on' if opt_branches else 'off'
 
         with tempfile.TemporaryDirectory(prefix="raxml-model-", dir=self.temp_dir) as workdir:
-            # Sanitize tree to fix any negative branch lengths before passing to RAxML
+            # Sanitize tree to fix any negative branch lengths or unifurcations before passing to RAxML
             sanitized_tree = self._sanitize_tree_file(tree_file, workdir=workdir)
             temp_prefix = os.path.join(workdir, 'model')
 
-            # Evaluate likelihood of seq data given tree in RAxML
+            # Optimize substitution model parameters for seq data given tree in RAxML
             cmd_args = [
                 self.raxml_path,
                 '--evaluate',
                 '--msa', seq_file,
                 '--threads', str(self.threads),
-                '--model', 'GTR',
+                '--model', str(model),
                 '--tree', sanitized_tree,
                 '--prefix', temp_prefix,
                 '--opt-model', 'on',
                 '--opt-branches', opt_branches_arg,
+                '--force', 'msa_allgaps',
                 '--redo',
             ]
             self._run_subprocess(cmd_args, label="RAxML-NG model optimization")
@@ -429,14 +431,17 @@ class RAxMLRunner(object):
                     needs_fix = True
                     break
 
+            has_unifurcation = any(
+                len(node.child_nodes()) == 1 for node in tree.postorder_internal_node_iter()
+            )
             # RAxML's Newick parser treats quotes around underscore labels as
             # literal characters. Serialize exact labels without those quotes.
             needs_label_serialization = any('_' in node.taxon.label for node in tree.leaf_node_iter())
-            if needs_fix or needs_label_serialization:
+            if needs_fix or has_unifurcation or needs_label_serialization:
                 logging.debug(f"Sanitizing RAxML tree serialization in {tree_file}")
-                for edge in tree.postorder_edge_iter():
-                    if edge.length is not None and edge.length < min_branch_length:
-                        edge.length = min_branch_length
+                sanitized_newick = serialize_tree_for_raxml(
+                    tree, min_branch_length=min_branch_length
+                )
 
                 # Write sanitized tree to an isolated temp file
                 if workdir is not None:
@@ -447,8 +452,8 @@ class RAxMLRunner(object):
                         prefix='raxml-sanitized-', suffix='.tre', dir=self.temp_dir
                     )
                     os.close(fd)
-                tree.write(path=sanitized_file, schema='newick',
-                          suppress_annotations=True, suppress_rooting=True, unquoted_underscores=True)
+                with open(sanitized_file, 'w') as fh:
+                    fh.write(sanitized_newick)
                 return sanitized_file
 
         except Exception as e:
