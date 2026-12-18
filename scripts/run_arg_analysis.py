@@ -894,6 +894,17 @@ Examples:
                         help='Clock rate in substitutions/site/year. Only used to annualize divergence-unit trees.')
     parser.add_argument('--generation-time-days', type=float, default=3.0,
                         help='Generation time used when annualizing generation-unit reassortment rates (default: 3.0)')
+    parser.add_argument('--trellis-opt-branches', action='store_true',
+                        help='Optimize branch lengths (keeping topology fixed) when scoring candidate trees '
+                             'in the final Viterbi trellis. Recommended when segments evolve at different rates '
+                             'or have lineage-specific rate heterogeneity.')
+    parser.add_argument('--deduplicate-exact', action='store_true',
+                        help='Collapse sequences that are 100%% identical across all segments before tree '
+                             'inference/reconciliation (lossless topologically; writes cluster map to '
+                             'deduplicated_clusters.json).')
+    parser.add_argument('--preflight-only', action='store_true',
+                        help='Run dataset preflight checks and print recommended settings, then exit '
+                             'before reconciliation and EM.')
     parser.add_argument('--keep-temp', action='store_true',
                         help='Keep temporary working directory inside output_dir after completion (for debugging)')
 
@@ -901,20 +912,30 @@ Examples:
 
 
 def _warn_alignment_order_and_overlaps(seq_files, max_scan_taxa=20, max_shared_taxa=5, min_overlap_bp=20):
-    """Emit lightweight startup warnings for ASCII case-order inversions or overlapping/nested CDSs."""
+    """Emit lightweight startup warnings for ASCII case-order inversions or overlapping/nested CDSs.
+
+    Returns a structured list of warning dicts so preflight reporting can include actionable prep guidance.
+    """
+    issues = []
     basenames = [os.path.basename(sf) for sf in seq_files]
     case_insensitive = sorted(basenames, key=lambda name: (name.lower(), name))
     if basenames != case_insensitive:
-        logger.warning(
-            "Alignment filenames sort differently under ASCII vs case-insensitive order "
-            "(ASCII: %s; case-insensitive: %s). Verify that segment order matches the "
-            "intended 5'->3' genome order.",
-            basenames,
-            case_insensitive,
+        msg = (
+            f"Alignment filenames sort differently under ASCII vs case-insensitive order "
+            f"(ASCII: {basenames}; case-insensitive: {case_insensitive}). Verify that segment "
+            f"order matches the intended 5'->3' genome order."
+        )
+        logger.warning(msg)
+        issues.append(
+            {
+                "kind": "ascii_order_inversion",
+                "message": msg,
+                "recommendation": "Prefix alignment and tree filenames with 01_, 02_, ... in 5'->3' genome order.",
+            }
         )
 
     if len(seq_files) < 2:
-        return
+        return issues
 
     from Bio import SeqIO
 
@@ -949,33 +970,428 @@ def _warn_alignment_order_and_overlaps(seq_files, max_scan_taxa=20, max_shared_t
 
             name_i, name_j = basenames[i], basenames[j]
             if all(a == b for a, b in pairs):
-                logger.warning(
-                    "Alignments '%s' and '%s' have identical ungapped sequences across %d sampled "
-                    "shared taxa; check for duplicated segments double-counting genome length.",
-                    name_i,
-                    name_j,
-                    len(shared),
+                msg = (
+                    f"Alignments '{name_i}' and '{name_j}' have identical ungapped sequences across "
+                    f"{len(shared)} sampled shared taxa; check for duplicated segments double-counting genome length."
+                )
+                logger.warning(msg)
+                issues.append(
+                    {
+                        "kind": "duplicate_segment",
+                        "segments": [name_i, name_j],
+                        "message": msg,
+                        "recommendation": f"Drop one of the duplicate segment files ('{name_i}' or '{name_j}').",
+                    }
                 )
             elif all(len(a) < len(b) and a in b for a, b in pairs):
                 rel = "an exact prefix" if all(b.startswith(a) for a, b in pairs) else "an exact substring"
-                logger.warning(
-                    "Alignment '%s' is %s of '%s' across %d sampled shared taxa; overlapping CDS "
-                    "alignments double-count genome length and inject spurious recombination boundaries.",
-                    name_i,
-                    rel,
-                    name_j,
-                    len(shared),
+                msg = (
+                    f"Alignment '{name_i}' is {rel} of '{name_j}' across {len(shared)} sampled shared taxa; "
+                    f"overlapping CDS alignments double-count genome length and inject spurious recombination boundaries."
+                )
+                logger.warning(msg)
+                issues.append(
+                    {
+                        "kind": "overlapping_segment",
+                        "inner": name_i,
+                        "outer": name_j,
+                        "message": msg,
+                        "recommendation": f"Remove overlapping CDS '{name_i}' (contained inside '{name_j}').",
+                    }
                 )
             elif all(len(b) < len(a) and b in a for a, b in pairs):
                 rel = "an exact prefix" if all(a.startswith(b) for a, b in pairs) else "an exact substring"
-                logger.warning(
-                    "Alignment '%s' is %s of '%s' across %d sampled shared taxa; overlapping CDS "
-                    "alignments double-count genome length and inject spurious recombination boundaries.",
-                    name_j,
-                    rel,
-                    name_i,
-                    len(shared),
+                msg = (
+                    f"Alignment '{name_j}' is {rel} of '{name_i}' across {len(shared)} sampled shared taxa; "
+                    f"overlapping CDS alignments double-count genome length and inject spurious recombination boundaries."
                 )
+                logger.warning(msg)
+                issues.append(
+                    {
+                        "kind": "overlapping_segment",
+                        "inner": name_j,
+                        "outer": name_i,
+                        "message": msg,
+                        "recommendation": f"Remove overlapping CDS '{name_j}' (contained inside '{name_i}').",
+                    }
+                )
+
+    return issues
+
+
+def _count_parsimony_informative_sites(seq_strings):
+    """Count sites with >= 2 DNA states (A/C/G/T) each appearing in >= 2 taxa (vectorized)."""
+    if len(seq_strings) < 4 or not seq_strings[0]:
+        return 0
+    aln_len = len(seq_strings[0])
+    if any(len(s) != aln_len for s in seq_strings):
+        return 0
+    arr = np.frombuffer("".join(seq_strings).encode("ascii", errors="replace"), dtype=np.uint8)
+    arr = arr.reshape(len(seq_strings), aln_len)
+    ge2 = np.zeros(aln_len, dtype=np.uint8)
+    for base_ord in (65, 67, 71, 84):  # A, C, G, T
+        ge2 += (np.count_nonzero(arr == base_ord, axis=0) >= 2).astype(np.uint8)
+    return int(np.count_nonzero(ge2 >= 2))
+
+
+def deduplicate_exact_inputs(
+    seq_files,
+    tree_files,
+    output_dir,
+    temp_dir,
+    tree_time_unit=TREE_TIME_UNIT_DIVERGENCE,
+):
+    """Collapse taxa with 100% identical sequences across all segments.
+
+    Preserves exact topology while removing zero-length polytomy ties. When precomputed
+    trees are provided, prunes the collapsed duplicate leaves cleanly into temp_dir.
+    """
+    from Bio import SeqIO
+    import dendropy
+
+    per_seg_records = []
+    per_seg_seqs = []
+    for sf in seq_files:
+        with open(sf, "r") as handle:
+            recs = list(SeqIO.parse(handle, "fasta"))
+        per_seg_records.append(recs)
+        per_seg_seqs.append({r.id.strip(): str(r.seq).upper() for r in recs})
+
+    if not per_seg_seqs or not per_seg_seqs[0]:
+        return seq_files, tree_files, {"n_input_taxa": 0, "n_kept_taxa": 0, "n_removed_taxa": 0, "clusters_path": None}
+
+    shared_taxa = sorted(set.intersection(*(set(d.keys()) for d in per_seg_seqs)))
+    clusters_by_sig = {}
+    for taxon in shared_taxa:
+        sig = tuple(d[taxon] for d in per_seg_seqs)
+        clusters_by_sig.setdefault(sig, []).append(taxon)
+
+    kept_set = set()
+    dropped = []
+    cluster_map = {}
+    for members in clusters_by_sig.values():
+        members_sorted = sorted(members)
+        rep = members_sorted[0]
+        kept_set.add(rep)
+        if len(members_sorted) > 1:
+            cluster_map[rep] = members_sorted
+            dropped.extend(members_sorted[1:])
+
+    n_input = len(shared_taxa)
+    n_removed = len(dropped)
+    if n_removed == 0:
+        logger.info("Exact deduplication: all %d taxa are unique across all segments.", n_input)
+        return seq_files, tree_files, {
+            "n_input_taxa": n_input,
+            "n_kept_taxa": n_input,
+            "n_removed_taxa": 0,
+            "n_duplicate_clusters": 0,
+            "clusters_path": None,
+        }
+
+    if normalize_cli_tree_time_unit(tree_time_unit) == TREE_TIME_UNIT_TIME:
+        logger.warning(
+            "Exact deduplication in dated mode collapses %d identical sequence(s) across %d cluster(s); "
+            "if duplicates carry different sampling dates, tip-date multiplicity and Ne may shift slightly.",
+            n_removed,
+            len(cluster_map),
+        )
+
+    dedup_aln_dir = os.path.join(temp_dir, "dedup_alignments")
+    os.makedirs(dedup_aln_dir, exist_ok=True)
+    new_seq_files = []
+    for sf, recs in zip(seq_files, per_seg_records):
+        dst = os.path.join(dedup_aln_dir, os.path.basename(sf))
+        filtered = [r for r in recs if r.id.strip() in kept_set]
+        with open(dst, "w") as handle:
+            SeqIO.write(filtered, handle, "fasta")
+        new_seq_files.append(dst)
+
+    new_tree_files = None
+    if tree_files:
+        dedup_tree_dir = os.path.join(temp_dir, "dedup_trees")
+        os.makedirs(dedup_tree_dir, exist_ok=True)
+        new_tree_files = []
+        for tf in tree_files:
+            tree = dendropy.Tree.get(
+                path=tf, schema="newick", rooting="default-rooted", preserve_underscores=True
+            )
+            present_drop = [
+                lbl for lbl in dropped if tree.taxon_namespace.get_taxon(lbl) is not None
+            ]
+            if present_drop:
+                tree.prune_taxa_with_labels(present_drop, suppress_unifurcations=True)
+            dst_t = os.path.join(dedup_tree_dir, os.path.basename(tf))
+            tree.write(
+                path=dst_t,
+                schema="newick",
+                suppress_annotations=True,
+                suppress_rooting=True,
+                unquoted_underscores=True,
+            )
+            new_tree_files.append(dst_t)
+
+    clusters_path = os.path.join(output_dir, "deduplicated_clusters.json")
+    write_json(
+        clusters_path,
+        {
+            "n_input_taxa": n_input,
+            "n_kept_taxa": len(kept_set),
+            "n_removed_taxa": n_removed,
+            "n_duplicate_clusters": len(cluster_map),
+            "clusters": cluster_map,
+        },
+    )
+    logger.info(
+        "Exact deduplication: kept %d unique genomes, collapsed %d exact duplicate(s) across %d cluster(s) (map: %s)",
+        len(kept_set),
+        n_removed,
+        len(cluster_map),
+        clusters_path,
+    )
+    return new_seq_files, new_tree_files, {
+        "n_input_taxa": n_input,
+        "n_kept_taxa": len(kept_set),
+        "n_removed_taxa": n_removed,
+        "n_duplicate_clusters": len(cluster_map),
+        "clusters_path": clusters_path,
+    }
+
+
+def run_preflight_checks(
+    seq_files,
+    tree_files,
+    args,
+    analysis_mode,
+    tree_time_unit,
+    raxml_threads,
+    order_overlap_issues=None,
+):
+    """Inspect phylogenetic signal, polytomies, duplicates, and rate heterogeneity and recommend CLI settings."""
+    from Bio import SeqIO
+    import dendropy
+
+    seg_names = _segment_names_from_files(seq_files)
+    per_seg_maps = []
+    segment_metrics = []
+    raw_tree_lengths = []
+
+    for idx, (sf, name) in enumerate(zip(seq_files, seg_names)):
+        with open(sf, "r") as handle:
+            seqs = {r.id.strip(): str(r.seq).upper() for r in SeqIO.parse(handle, "fasta")}
+        per_seg_maps.append(seqs)
+        seq_vals = list(seqs.values())
+        n_taxa = len(seq_vals)
+        aln_len = len(seq_vals[0]) if seq_vals else 0
+        uniq_seqs = len(set(seq_vals))
+        pi_sites = _count_parsimony_informative_sites(seq_vals)
+        pi_per_branch = pi_sites / max(n_taxa - 2, 1) if n_taxa >= 3 else 0.0
+
+        tree_length = None
+        zero_like_pct = None
+        max_depth = None
+        if tree_files and idx < len(tree_files) and tree_files[idx] and os.path.isfile(tree_files[idx]):
+            try:
+                tree = dendropy.Tree.get(
+                    path=tree_files[idx],
+                    schema="newick",
+                    rooting="default-rooted",
+                    preserve_underscores=True,
+                )
+                edges = [e for e in tree.preorder_edge_iter() if e.tail_node is not None]
+                bls = [float(e.length) if e.length is not None else 0.0 for e in edges]
+                tree_length = float(sum(bls))
+                if tree_length > 0.0:
+                    raw_tree_lengths.append(tree_length)
+                zero_like_pct = (100.0 * sum(1 for b in bls if b <= 1e-6) / len(bls)) if bls else 0.0
+                depth = 0
+                stack = [(tree.seed_node, 0)]
+                while stack:
+                    nd, d = stack.pop()
+                    if d > depth:
+                        depth = d
+                    for ch in nd.child_node_iter():
+                        stack.append((ch, d + 1))
+                max_depth = depth
+            except Exception as exc:
+                logger.warning("Preflight could not parse tree %s: %s", tree_files[idx], exc)
+
+        segment_metrics.append(
+            {
+                "segment": name,
+                "length_bp": aln_len,
+                "n_taxa": n_taxa,
+                "unique_seqs": uniq_seqs,
+                "pi_sites": pi_sites,
+                "pi_per_internal_branch": round(pi_per_branch, 3),
+                "tree_length": round(tree_length, 5) if tree_length is not None else None,
+                "zero_like_branch_pct": round(zero_like_pct, 1) if zero_like_pct is not None else None,
+                "max_depth": max_depth,
+            }
+        )
+
+    shared_taxa = sorted(set.intersection(*(set(m.keys()) for m in per_seg_maps))) if per_seg_maps else []
+    n_taxa_shared = len(shared_taxa)
+    concat_counts = {}
+    for taxon in shared_taxa:
+        sig = tuple(m[taxon] for m in per_seg_maps)
+        concat_counts[sig] = concat_counts.get(sig, 0) + 1
+    exact_dup_count = sum(c - 1 for c in concat_counts.values() if c > 1)
+    n_dup_clusters = sum(1 for c in concat_counts.values() if c > 1)
+
+    tree_length_ratio = (max(raw_tree_lengths) / min(raw_tree_lengths)) if len(raw_tree_lengths) >= 2 else 1.0
+    total_bp = sum(m["length_bp"] for m in segment_metrics)
+
+    logger.info("\n" + "=" * 60)
+    logger.info(
+        "Dataset Preflight Summary (%d taxa, %d segments, %d bp)",
+        n_taxa_shared,
+        len(segment_metrics),
+        total_bp,
+    )
+    logger.info("=" * 60)
+    header = f"  {'Segment':<22s} {'Length':>7s} {'Uniq':>5s} {'PI':>6s} {'PI/br':>6s} {'TreeLen':>8s} {'<=1e-6':>7s}"
+    logger.info(header)
+    for m in segment_metrics:
+        tl_str = f"{m['tree_length']:8.3f}" if m["tree_length"] is not None else f"{'-':>8s}"
+        zp_str = f"{m['zero_like_branch_pct']:6.1f}%" if m["zero_like_branch_pct"] is not None else f"{'-':>7s}"
+        logger.info(
+            "  %-22s %7d %5d %6d %6.2f %s %s",
+            m["segment"][:22],
+            m["length_bp"],
+            m["unique_seqs"],
+            m["pi_sites"],
+            m["pi_per_internal_branch"],
+            tl_str,
+            zp_str,
+        )
+
+    warnings_list = []
+    recommended_flags = []
+    data_prep_notes = []
+
+    for issue in order_overlap_issues or []:
+        rec = issue.get("recommendation")
+        if rec:
+            data_prep_notes.append(rec)
+
+    low_signal_segs = [
+        m for m in segment_metrics
+        if n_taxa_shared >= 10
+        and (
+            m["pi_per_internal_branch"] < 0.5
+            or (m["zero_like_branch_pct"] is not None and m["zero_like_branch_pct"] >= 65.0)
+        )
+    ]
+    very_low_signal_segs = [
+        m for m in segment_metrics
+        if n_taxa_shared >= 20
+        and (
+            m["pi_per_internal_branch"] < 0.3
+            or (n_taxa_shared >= 30 and m["pi_sites"] < 100)
+        )
+    ]
+
+    if low_signal_segs:
+        seg_desc = ", ".join(
+            f"{m['segment']} (PI/br={m['pi_per_internal_branch']:.2f}"
+            + (f", <=1e-6={m['zero_like_branch_pct']:.0f}%" if m["zero_like_branch_pct"] is not None else "")
+            + ")"
+            for m in low_signal_segs
+        )
+        msg = f"Under-resolved segment(s) detected: {seg_desc}."
+        logger.warning(msg)
+        warnings_list.append(msg)
+
+        if getattr(args, "beam_mode", "likelihood") != "pareto":
+            recommended_flags.append("--beam-mode pareto")
+        if getattr(args, "beam_width", 256) <= 0 or getattr(args, "beam_width", 256) > 32:
+            recommended_flags.append("--beam-width 16")
+        if float(getattr(args, "min_alt_logl_gain", 0.0)) < 1.5:
+            recommended_flags.append("--min-alt-logl-gain 2.0")
+
+        if analysis_mode == ANALYSIS_MODE_RECOMBINATION and very_low_signal_segs:
+            target_pi = max(150, int(0.5 * max(n_taxa_shared - 2, 1)))
+            names_str = ", ".join(m["segment"] for m in very_low_signal_segs)
+            data_prep_notes.append(
+                f"Merge tiny/low-signal segment(s) ({names_str}) with adjacent regions or partition "
+                f"the genome into windows targeting >= {target_pi} parsimony-informative sites per segment."
+            )
+
+    if (
+        normalize_cli_tree_time_unit(tree_time_unit) == TREE_TIME_UNIT_DIVERGENCE
+        and tree_length_ratio >= 2.0
+        and not getattr(args, "trellis_opt_branches", False)
+    ):
+        msg = (
+            f"ML tree lengths span {tree_length_ratio:.1f}x across segments in substitution units; "
+            f"fixed-branch trellis scoring can penalize reconciled trees when genes have different "
+            f"lineage-specific evolutionary rates."
+        )
+        logger.warning(msg)
+        warnings_list.append(msg)
+        recommended_flags.append("--trellis-opt-branches")
+        data_prep_notes.append(
+            "If sequences have multi-year sampling dates, consider time-calibrated trees with "
+            "--tree-time-unit dated so all segments share a calendar time scale."
+        )
+
+    if exact_dup_count > 0:
+        logger.info(
+            "  Exact genome-wide duplicates: %d duplicate sequence(s) across %d cluster(s) (%d/%d unique).",
+            exact_dup_count,
+            n_dup_clusters,
+            n_taxa_shared - exact_dup_count,
+            n_taxa_shared,
+        )
+        if not getattr(args, "deduplicate_exact", False) and (
+            exact_dup_count >= 5 or (n_taxa_shared >= 20 and exact_dup_count / n_taxa_shared >= 0.02)
+        ):
+            msg = (
+                f"Found {exact_dup_count} exact genome-wide duplicate sequence(s) across "
+                f"{n_dup_clusters} cluster(s). Exact deduplication removes zero-length cherry noise "
+                f"(avoid whole-genome similarity clustering like MMseqs2/CD-HIT for recombination, "
+                f"as it can collapse real recombinants into their major parent)."
+            )
+            logger.warning(msg)
+            warnings_list.append(msg)
+            recommended_flags.append("--deduplicate-exact")
+
+    if n_taxa_shared >= 150 and raxml_threads == 1:
+        msg = f"Dataset has {n_taxa_shared} taxa with --raxml-threads 1; multi-threading RAxML will speed up scoring."
+        logger.warning(msg)
+        warnings_list.append(msg)
+        recommended_flags.append("--raxml-threads 4")
+        if "--beam-mode pareto" not in recommended_flags and getattr(args, "beam_mode", "likelihood") != "pareto":
+            recommended_flags.append("--beam-mode pareto")
+        if "--beam-width 16" not in recommended_flags and (
+            getattr(args, "beam_width", 256) <= 0 or getattr(args, "beam_width", 256) > 32
+        ):
+            recommended_flags.append("--beam-width 16")
+
+    if data_prep_notes:
+        logger.info("\n  Recommended input preparation:")
+        for note in data_prep_notes:
+            logger.info("    - %s", note)
+
+    if recommended_flags:
+        joined = " ".join(recommended_flags)
+        logger.info("\n  Recommended flags for this dataset: %s", joined)
+    elif not data_prep_notes:
+        logger.info("  Preflight checks passed: no additional flag changes recommended.")
+
+    return {
+        "n_taxa": n_taxa_shared,
+        "n_segments": len(segment_metrics),
+        "total_bp": total_bp,
+        "exact_duplicate_taxa": exact_dup_count,
+        "exact_duplicate_clusters": n_dup_clusters,
+        "tree_length_ratio": round(tree_length_ratio, 3),
+        "segments": segment_metrics,
+        "warnings": warnings_list,
+        "data_prep_recommendations": data_prep_notes,
+        "recommended_flags": recommended_flags,
+    }
 
 
 def fit_substitution_model(
@@ -1141,6 +1557,30 @@ def _finalize_and_write_diagnostics(
         logger.info(f"Recombination events detected: {int(n_recomb)}")
         logger.info(f"TreeSequence file: {os.path.join(output_dir, 'arg_treesequence.trees')}")
 
+    estimate_status = em_diagnostics.get("estimate_status")
+    if estimate_status == "hit_upper_bound" and rate_bounds and rate_bounds[1] > 0:
+        like_diag = em_diagnostics.get("likelihood_diagnostics") or {}
+        obs_ev = like_diag.get("observed_recombination_events")
+        exposure = like_diag.get("recomb_exposure")
+        suggested_upper = float(rate_bounds[1]) * 10.0
+        mle_note = ""
+        if obs_ev is not None and exposure is not None and float(exposure) > 0:
+            unconstrained = float(obs_ev) / float(exposure)
+            mle_note = f" (unconstrained MLE ~ {unconstrained:.6g})"
+            suggested_upper = max(suggested_upper, unconstrained * 5.0)
+        logger.warning(
+            "Rate estimate clipped at upper bound %.6g%s. Re-run with --rec-rate-upper %.3g "
+            "(and check any under-resolved segments or branch-length warnings flagged in preflight).",
+            float(rate_bounds[1]),
+            mle_note,
+            suggested_upper,
+        )
+    elif estimate_status == "hit_lower_bound" and rate_bounds and rate_bounds[0] > 0:
+        logger.warning(
+            "Rate estimate clipped at positive lower bound %.6g. Consider lowering --rec-rate-lower.",
+            float(rate_bounds[0]),
+        )
+
     em_diagnostics.update(
         {
             "analysis_mode": analysis_mode,
@@ -1231,7 +1671,7 @@ def main():
         raw_seq_files, raw_tree_files = _discover_inputs(
             ALIGNMENT_DIR, TREE_DIR, skip_tree_inference=args.skip_tree_inference
         )
-        _warn_alignment_order_and_overlaps(raw_seq_files)
+        order_overlap_issues = _warn_alignment_order_and_overlaps(raw_seq_files)
 
         prepared_inputs = prepare_analysis_inputs(
             raw_seq_files,
@@ -1241,13 +1681,24 @@ def main():
             isolate_field=args.isolate_field,
         )
         seq_files = prepared_inputs.seq_files
+        prepared_tree_files = prepared_inputs.tree_files
         if prepared_inputs.label_map_path:
             logger.info(f"Derived label map: {prepared_inputs.label_map_path}")
             logger.info(f"Normalized alignments: {prepared_inputs.normalized_alignments_dir}")
-            if prepared_inputs.tree_files:
+            if prepared_tree_files:
                 logger.info(f"Normalized trees: {prepared_inputs.normalized_trees_dir}")
 
-        # Calculate total genome length after any reassortment normalization.
+        dedup_summary = None
+        if args.deduplicate_exact:
+            seq_files, prepared_tree_files, dedup_summary = deduplicate_exact_inputs(
+                seq_files,
+                prepared_tree_files,
+                output_dir,
+                temp_dir,
+                tree_time_unit=TREE_TIME_UNIT,
+            )
+
+        # Calculate total genome length after any reassortment normalization / deduplication.
         segment_lengths = get_segment_lengths(seq_files)
         genome_length = sum(segment_lengths)
         boundary_positions = get_boundary_positions(segment_lengths)
@@ -1255,8 +1706,10 @@ def main():
         if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT:
             logger.info(f"Segment boundary positions: {boundary_positions}")
 
-        if prepared_inputs.tree_files:
-            ml_tree_files = prepared_inputs.tree_files
+        if prepared_tree_files:
+            ml_tree_files = prepared_tree_files
+        elif args.preflight_only:
+            ml_tree_files = None
         else:
             infer_tree_dir = (
                 prepared_inputs.normalized_trees_dir
@@ -1270,6 +1723,24 @@ def main():
             except Exception as e:
                 logger.error(f"RAxML-NG failed: {e}")
                 raise RuntimeError(f"Could not find or infer trees for all segments: {e}") from e
+
+        preflight_report = run_preflight_checks(
+            seq_files,
+            ml_tree_files,
+            args,
+            analysis_mode=ANALYSIS_MODE,
+            tree_time_unit=TREE_TIME_UNIT,
+            raxml_threads=RAXML_THREADS,
+            order_overlap_issues=order_overlap_issues,
+        )
+        if dedup_summary is not None:
+            preflight_report["deduplication"] = dedup_summary
+
+        if args.preflight_only:
+            preflight_path = os.path.join(output_dir, "preflight_report.json")
+            write_json(preflight_path, preflight_report)
+            logger.info("Preflight report saved: %s (--preflight-only set; exiting).", preflight_path)
+            return output_dir
 
         # Build consensus reference tree
         ref = get_reference_tree(ml_tree_files, output_dir)
@@ -1319,6 +1790,7 @@ def main():
             seed=args.seed,
             tree_units=TREE_TIME_UNIT,
             clock_rate=raxml_clock_rate,
+            trellis_opt_branches=args.trellis_opt_branches,
         )
 
         # Basic ARG reconstruction (caches candidate trellis for run_EM)
@@ -1433,6 +1905,9 @@ def main():
                 em_diagnostics["em_error"] = em_error
 
         em_diagnostics["substitution_model"] = raxml.model
+        em_diagnostics["trellis_opt_branches"] = bool(args.trellis_opt_branches)
+        em_diagnostics["deduplicate_exact"] = bool(args.deduplicate_exact)
+        em_diagnostics["preflight"] = preflight_report
         _finalize_and_write_diagnostics(
             output_dir=output_dir,
             args=args,

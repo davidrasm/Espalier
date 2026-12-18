@@ -77,6 +77,7 @@ class ARGBuilder(object):
         self.tree_units = normalize_tree_units(raw_tree_units)
         self.raw_tree_units = raw_tree_units if raw_tree_units is not None else TREE_UNITS_SUBSTITUTIONS
         self.clock_rate = kwargs.get('clock_rate', getattr(reconciler, 'clock_rate', None))
+        self.trellis_opt_branches = bool(kwargs.get('trellis_opt_branches', False))
         self.last_clean_tree_path = None
         self._trellis_cache = None
 
@@ -102,6 +103,7 @@ class ARGBuilder(object):
             getattr(self.reconciler, 'clock_rate', None),
             self.tree_units,
             self.clock_rate,
+            self.trellis_opt_branches,
             getattr(self.raxml, 'model', None),
             getattr(self.raxml, 'precision', None),
         )
@@ -672,7 +674,11 @@ class ARGBuilder(object):
                     # Prefer the segment ML tree (penultimate before Consensus) as reference scale.
                     ref_tree = trees[-2] if len(trees) >= 2 else trees[0]
                     seg_branch_scale = estimate_tree_clock_scale(ref_tree, seq_file)
-            elif self.tree_units == TREE_UNITS_SUBSTITUTIONS and len(trees) >= 2:
+            elif (
+                not self.trellis_opt_branches
+                and self.tree_units == TREE_UNITS_SUBSTITUTIONS
+                and len(trees) >= 2
+            ):
                 # Match candidate total divergence to the segment ML tree (penultimate before
                 # Consensus) strictly on temporary scoring clones so gene-rate heterogeneity
                 # does not penalize Consensus/Reconciled/Previous topologies under --opt-branches off.
@@ -682,8 +688,11 @@ class ARGBuilder(object):
                         self._scale_tree_for_scoring(tr, target_length) for tr in trees
                     ]
             if use_batch and scoring_trees:
+                batch_kwargs = {"branch_scale": seg_branch_scale}
+                if self.trellis_opt_branches:
+                    batch_kwargs["opt_branches"] = True
                 tree_likes = self.raxml.get_tree_likelihoods_batch(
-                    scoring_trees, seq_file, branch_scale=seg_branch_scale
+                    scoring_trees, seq_file, **batch_kwargs
                 )
             else:
                 tree_likes = []
@@ -701,7 +710,12 @@ class ARGBuilder(object):
                             suppress_annotations=True,
                             suppress_rooting=True,
                         )
-                        logL = self.raxml.get_tree_likelihood(temp_tree_file, seq_file)
+                        if self.trellis_opt_branches:
+                            logL = self.raxml.get_tree_likelihood(
+                                temp_tree_file, seq_file, opt_branches=True
+                            )
+                        else:
+                            logL = self.raxml.get_tree_likelihood(temp_tree_file, seq_file)
                         tree_likes.append(logL)
             like_array.append(tree_likes)
 

@@ -198,6 +198,7 @@ class RAxMLRunner(object):
                 '--prefix', temp_prefix,
                 '--opt-model', opt_model_arg,
                 '--opt-branches', opt_branches_arg,
+                '--force', 'msa_allgaps',
                 '--redo',
             ]
             self._run_subprocess(cmd_args, label="RAxML-NG likelihood evaluation")
@@ -334,29 +335,84 @@ class RAxMLRunner(object):
             results.extend(self._run_sitelh_newick_batch(pending, seq_file, precision=precision))
         return results
 
-    def get_tree_likelihoods_batch(
-        self, trees_or_files, seq_file, max_batch_trees=None, precision=None, branch_scale=1.0
-    ):
-        """Evaluate total log likelihoods for many trees using fixed model/branches.
+    @staticmethod
+    def _topology_dedup_key(tree):
+        """Canonical rooted topology key ignoring branch lengths (iterative, recursion-safe)."""
+        order = []
+        stack = [tree.seed_node]
+        while stack:
+            node = stack.pop()
+            order.append(node)
+            for child in node.child_node_iter():
+                stack.append(child)
+        node_keys = {}
+        for node in reversed(order):
+            if node.is_leaf():
+                node_keys[node] = node.taxon.label if node.taxon is not None else (node.label or "")
+            else:
+                children = [node_keys[ch] for ch in node.child_node_iter()]
+                if len(children) == 1:
+                    node_keys[node] = children[0]
+                else:
+                    children.sort()
+                    node_keys[node] = "(" + ",".join(children) + ")"
+        return node_keys[tree.seed_node]
 
-        Processes trees in bounded chunks and sums site likelihoods per chunk so
-        peak memory stays low even on long alignments.
+    def get_tree_likelihoods_batch(
+        self,
+        trees_or_files,
+        seq_file,
+        max_batch_trees=None,
+        precision=None,
+        branch_scale=1.0,
+        opt_branches=False,
+    ):
+        """Evaluate total log likelihoods for many trees (fixed branches by default).
+
+        When ``opt_branches=False``, processes trees in bounded ``--sitelh`` chunks
+        and sums site likelihoods per chunk so peak memory stays low.
+        When ``opt_branches=True``, deduplicates candidate topologies and evaluates
+        each unique topology with single-tree ``raxml-ng --evaluate --opt-branches on``
+        (avoiding RAxML-NG v2 multi-tree ``--evaluate`` bugs).
         """
         items = list(trees_or_files)
         if not items:
             return []
 
-        if type(self).get_tree_likelihood is not _ORIG_GET_TREE_LIKELIHOOD:
+        if opt_branches or type(self).get_tree_likelihood is not _ORIG_GET_TREE_LIKELIHOOD:
             results = []
+            topo_cache = {}
             os.makedirs(self.temp_dir, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="raxml-eval-", dir=self.temp_dir) as workdir:
                 for idx, item in enumerate(items):
+                    cache_key = None
+                    if opt_branches:
+                        if isinstance(item, dendropy.Tree):
+                            cache_key = self._topology_dedup_key(item)
+                        else:
+                            cache_key = ("file", os.path.abspath(str(item)))
+                        if cache_key in topo_cache:
+                            results.append(topo_cache[cache_key])
+                            continue
+
                     if isinstance(item, dendropy.Tree):
                         path = str(Path(workdir) / f"tree_{idx}.tre")
-                        Path(path).write_text(serialize_tree_for_raxml(item, branch_scale=branch_scale))
-                        results.append(float(self.get_tree_likelihood(path, seq_file)))
+                        Path(path).write_text(
+                            serialize_tree_for_raxml(item, branch_scale=branch_scale)
+                        )
                     else:
-                        results.append(float(self.get_tree_likelihood(str(item), seq_file)))
+                        path = str(item)
+
+                    if opt_branches:
+                        logL = float(
+                            self.get_tree_likelihood(
+                                path, seq_file, opt_model=False, opt_branches=True
+                            )
+                        )
+                        topo_cache[cache_key] = logL
+                    else:
+                        logL = float(self.get_tree_likelihood(path, seq_file))
+                    results.append(logL)
             return results
 
         chunk_size = max(1, int(max_batch_trees or self.max_batch_trees))

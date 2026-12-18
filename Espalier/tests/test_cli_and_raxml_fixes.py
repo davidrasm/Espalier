@@ -1417,3 +1417,231 @@ def test_write_tip_dates_and_get_raxml_tree_preserve_underscores_unquoted(tmp_pa
         parsed_taxa[fields[0]] = float(fields[1])
     assert set(parsed_taxa) == {"virus_A_1", "virus_B_2", "virus_C_3", "virus_D_4"}
 
+
+def test_raxml_batch_opt_branches_deduplicates_topologies(tmp_path, monkeypatch):
+    """opt_branches=True deduplicates identical rooted topologies and forwards opt_branches=True."""
+    calls = []
+
+    def _fake_get_ll(self, tree_file, seq_file, opt_model=False, opt_branches=False):
+        calls.append((Path(tree_file).read_text().strip(), opt_model, opt_branches))
+        return -10.0 - float(len(calls))
+
+    monkeypatch.setattr(RAxMLRunner, "get_tree_likelihood", _fake_get_ll)
+    runner = RAxMLRunner(raxml_path="fake-raxml", temp_dir=str(tmp_path))
+
+    t1 = dendropy.Tree.get(data="((A:0.1,B:0.1):0.1,(C:0.1,D:0.1):0.1);", schema="newick")
+    t1_rescaled = dendropy.Tree.get(data="((B:0.9,A:0.4):0.5,(D:0.2,C:0.8):0.3);", schema="newick")
+    t2 = dendropy.Tree.get(data="((A:0.1,C:0.1):0.1,(B:0.1,D:0.1):0.1);", schema="newick")
+
+    scores = runner.get_tree_likelihoods_batch([t1, t1_rescaled, t2], "seg.fa", opt_branches=True)
+    assert len(calls) == 2
+    assert all(opt_m is False and opt_b is True for _, opt_m, opt_b in calls)
+    assert scores[0] == scores[1]
+    assert scores[2] != scores[0]
+
+
+def test_argbuilder_trellis_opt_branches_cache_key_and_forwarding(tmp_path):
+    """ARGBuilder includes trellis_opt_branches in cache key and forwards opt_branches only when enabled."""
+    from Espalier.ARGBuilder import ARGBuilder
+
+    seen_kwargs = []
+
+    class _StubRAxML:
+        model = "JC"
+        precision = 6
+
+        def get_tree_likelihoods_batch(self, trees, seq_file, **kwargs):
+            seen_kwargs.append(dict(kwargs))
+            return [-5.0 for _ in trees]
+
+    class _StubReconciler:
+        tree_units = "substitutions"
+        clock_rate = None
+
+    ref = dendropy.Tree.get(data="((A:0.1,B:0.1):0.1,(C:0.1,D:0.1):0.1);", schema="newick")
+    t_ml = dendropy.Tree.get(data="((A:0.5,B:0.5):0.5,(C:0.5,D:0.5):0.5);", schema="newick")
+
+    ab_off = ARGBuilder(_StubReconciler(), _StubRAxML(), temp_dir=str(tmp_path), trellis_opt_branches=False)
+    ab_on = ARGBuilder(_StubReconciler(), _StubRAxML(), temp_dir=str(tmp_path), trellis_opt_branches=True)
+
+    assert ab_off._trellis_cache_key(["t1.tre"], ["s1.fa"], ref) != ab_on._trellis_cache_key(["t1.tre"], ["s1.fa"], ref)
+
+    ab_off._get_like_array(["s1.fa"], [[t_ml, ref]])
+    ab_on._get_like_array(["s1.fa"], [[t_ml, ref]])
+    assert "opt_branches" not in seen_kwargs[0]
+    assert seen_kwargs[1].get("opt_branches") is True
+
+
+def test_deduplicate_exact_inputs_collapses_identical_and_keeps_recombinants(tmp_path):
+    """Exact deduplication removes only 100%-identical multi-segment genomes and prunes ML trees."""
+    aln_dir = tmp_path / "alns"
+    tree_dir = tmp_path / "trees"
+    out_dir = tmp_path / "out"
+    temp_dir = tmp_path / "temp"
+    aln_dir.mkdir()
+    tree_dir.mkdir()
+    out_dir.mkdir()
+    temp_dir.mkdir()
+
+    # T1 and T2 are 100% identical across both segments; T3 is a recombinant (matches T1 on seg1, T4 on seg2)
+    seg1 = aln_dir / "01_seg1.fasta"
+    seg2 = aln_dir / "02_seg2.fasta"
+    seg1.write_text(">T1\nAAAAACCCCC\n>T2\nAAAAACCCCC\n>T3\nAAAAACCCCC\n>T4\nGGGGGTTTTT\n")
+    seg2.write_text(">T1\nAAAAAAAAAA\n>T2\nAAAAAAAAAA\n>T3\nCCCCCCCCCC\n>T4\nCCCCCCCCCC\n")
+
+    t1 = tree_dir / "01_seg1_ML.tre"
+    t2 = tree_dir / "02_seg2_ML.tre"
+    t1.write_text("(((T1:0.001,T2:0.001):0.01,T3:0.02):0.1,T4:0.1);\n")
+    t2.write_text("((T1:0.001,T2:0.001):0.1,(T3:0.01,T4:0.01):0.1);\n")
+
+    new_seqs, new_trees, summary = RunArgAnalysis.deduplicate_exact_inputs(
+        [str(seg1), str(seg2)],
+        [str(t1), str(t2)],
+        str(out_dir),
+        str(temp_dir),
+    )
+    assert summary["n_input_taxa"] == 4
+    assert summary["n_kept_taxa"] == 3
+    assert summary["n_removed_taxa"] == 1
+    assert summary["n_duplicate_clusters"] == 1
+    clusters = json.loads(Path(summary["clusters_path"]).read_text())
+    assert clusters["clusters"] == {"T1": ["T1", "T2"]}
+
+    # T3 (recombinant) MUST be preserved in both alignments and pruned trees
+    for sf in new_seqs:
+        ids = [line[1:].strip() for line in Path(sf).read_text().splitlines() if line.startswith(">")]
+        assert sorted(ids) == ["T1", "T3", "T4"]
+    for tf in new_trees:
+        tr = dendropy.Tree.get(path=tf, schema="newick", preserve_underscores=True)
+        assert sorted(nd.taxon.label for nd in tr.leaf_node_iter()) == ["T1", "T3", "T4"]
+
+
+def test_preflight_only_and_recommendations_and_upper_bound_hint(tmp_path, monkeypatch, caplog):
+    """Preflight recommends concrete flags for low-signal/rate-heterogeneous/duplicate data and stops nagging once set."""
+    aln_dir = tmp_path / "alns"
+    tree_dir = tmp_path / "trees"
+    aln_dir.mkdir()
+    tree_dir.mkdir()
+
+    # 20 taxa: 2 identical duplicates (T01 == T02, 1/20 = 5% >= 2% threshold),
+    # seg1 well-resolved (TL ~ 4.5), seg2 tiny/constant (TL << seg1, 100% <= 1e-6)
+    taxa = [f"T{i:02d}" for i in range(1, 21)]
+    seg1_lines = []
+    seg2_lines = []
+    for idx, tx in enumerate(taxa):
+        eff = 0 if idx in (0, 1) else idx  # Only T01 and T02 are identical
+        chars = ["A"] * 120
+        # Add informative clade splits plus a unique marker per lineage so exactly 19/20 are unique
+        for bit in range(5):
+            if (eff >> bit) & 1:
+                for p in range(bit * 12, (bit + 1) * 12):
+                    chars[p] = "G"
+        chars[60 + eff] = "T"
+        s1 = "".join(chars)
+        s2 = "A" * 40  # 0 PI sites -> PI/br = 0.0
+        seg1_lines.append(f">{tx}\n{s1}\n")
+        seg2_lines.append(f">{tx}\n{s2}\n")
+
+    (aln_dir / "01_seg1.fasta").write_text("".join(seg1_lines))
+    (aln_dir / "02_seg2.fasta").write_text("".join(seg2_lines))
+
+    def _build_ladder(bl_internal, bl_tip):
+        cur = f"({taxa[0]}:{bl_tip},{taxa[1]}:{bl_tip})"
+        for tx in taxa[2:]:
+            cur = f"({cur}:{bl_internal},{tx}:{bl_tip})"
+        return cur + ";\n"
+
+    (tree_dir / "01_seg1_ML.tre").write_text(_build_ladder(0.15, 0.10))
+    (tree_dir / "02_seg2_ML.tre").write_text(_build_ladder(1e-7, 1e-7))  # 100% <= 1e-6, TL << seg1
+
+    out_base = tmp_path / "out_preflight"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_arg_analysis.py",
+            "--alignments", str(aln_dir),
+            "--trees", str(tree_dir),
+            "--output", str(out_base),
+            "--analysis-mode", "recombination",
+            "--tree-time-unit", "substitutions",
+            "--skip-tree-inference",
+            "--preflight-only",
+        ],
+    )
+    caplog.set_level("INFO")
+    out_dir = Path(RunArgAnalysis.main())
+    report_path = out_dir / "preflight_report.json"
+    assert report_path.exists()
+    assert not (out_dir / "arg_treesequence.trees").exists()
+    report = json.loads(report_path.read_text())
+    assert report["n_taxa"] == 20
+    assert report["exact_duplicate_taxa"] == 1
+    assert "--beam-mode pareto" in report["recommended_flags"]
+    assert "--beam-width 16" in report["recommended_flags"]
+    assert "--min-alt-logl-gain 2.0" in report["recommended_flags"]
+    assert "--trellis-opt-branches" in report["recommended_flags"]
+    assert "--deduplicate-exact" in report["recommended_flags"]
+    assert "Recommended flags for this dataset:" in caplog.text
+
+    # Re-run with recommended flags enabled: no flag recommendations should remain
+    out_base2 = tmp_path / "out_preflight_clean"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_arg_analysis.py",
+            "--alignments", str(aln_dir),
+            "--trees", str(tree_dir),
+            "--output", str(out_base2),
+            "--analysis-mode", "recombination",
+            "--tree-time-unit", "substitutions",
+            "--skip-tree-inference",
+            "--beam-mode", "pareto",
+            "--beam-width", "16",
+            "--min-alt-logl-gain", "2.0",
+            "--trellis-opt-branches",
+            "--deduplicate-exact",
+            "--preflight-only",
+        ],
+    )
+    out_dir2 = Path(RunArgAnalysis.main())
+    report2 = json.loads((out_dir2 / "preflight_report.json").read_text())
+    assert report2["n_taxa"] == 19
+    assert report2["recommended_flags"] == []
+    assert (out_dir2 / "deduplicated_clusters.json").exists()
+
+    # Verify upper-bound clipping logs a concrete --rec-rate-upper recommendation
+    caplog.clear()
+    args_stub = SimpleNamespace(
+        tree_time_unit="divergence",
+        generation_time_days=3.0,
+        clock_rate=None,
+        seed=12345,
+        model="auto",
+    )
+    RunArgAnalysis._finalize_and_write_diagnostics(
+        output_dir=str(out_dir2),
+        args=args_stub,
+        analysis_mode="recombination",
+        initial_rate=1e-4,
+        rate_bounds=(0.0, 0.01),
+        rec_rate_est=0.01,
+        n_recomb=200,
+        ts=None,
+        seq_files=[str(aln_dir / "01_seg1.fasta")],
+        segment_lengths=[120],
+        boundary_positions=[],
+        em_diagnostics={
+            "estimate_status": "hit_upper_bound",
+            "likelihood_diagnostics": {
+                "observed_recombination_events": 200,
+                "recomb_exposure": 10000.0,
+            },
+        },
+        em_failed=False,
+    )
+    assert "--rec-rate-upper" in caplog.text
+    assert "0.02" in caplog.text
+
+
