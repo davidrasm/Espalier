@@ -33,7 +33,6 @@ import argparse
 import datetime
 import logging
 import numpy as np
-import dendropy
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -53,7 +52,13 @@ from Espalier.ReassortmentEvents import cluster_reassortment_events
 from Espalier.SCARLikelihood import BoundarySCAR, SCAR
 from Espalier.TreeTime import estimate_tree_clock_scale
 from Espalier import TreeOps, Utils
-from Espalier.ARGNodeTypes import RECOMBINANT_FLAG, summarize_recombination_events
+from Espalier.ARGNodeTypes import (
+    get_edges_left,
+    get_edges_parent,
+    get_edges_right,
+    get_nodes_time,
+    summarize_recombination_events,
+)
 from Espalier.AnalysisUtils import write_json
 
 # Modern converter for improved TreeSequence conversion
@@ -669,18 +674,10 @@ def extract_recombination_info(ts, seq_files, output_dir):
     logger.info("Step 4: Extracting recombination information")
     logger.info("=" * 60)
 
-    node_times = getattr(ts, "nodes_time", None)
-    if node_times is None:
-        node_times = ts.tables.nodes.time
-
-    edges_parent = getattr(ts, "edges_parent", None)
-    edges_left = getattr(ts, "edges_left", None)
-    edges_right = getattr(ts, "edges_right", None)
-    if edges_parent is None or edges_left is None or edges_right is None:
-        edges = ts.tables.edges
-        edges_parent = edges.parent
-        edges_left = edges.left
-        edges_right = edges.right
+    node_times = get_nodes_time(ts)
+    edges_parent = get_edges_parent(ts)
+    edges_left = get_edges_left(ts)
+    edges_right = get_edges_right(ts)
 
     recomb_summary = summarize_recombination_events(ts)
     recomb_node_ids = recomb_summary["recomb_node_ids"]
@@ -1005,11 +1002,7 @@ def fit_substitution_model(
             if clock_rate is not None and float(clock_rate) > 0.0:
                 branch_scale = float(clock_rate)
             else:
-                from Bio import SeqIO
-
-                with open(concat_file, "r") as handle:
-                    seq_dict = {rec.id.strip(): str(rec.seq) for rec in SeqIO.parse(handle, "fasta")}
-                branch_scale = estimate_tree_clock_scale(ref, seq_dict)
+                branch_scale = estimate_tree_clock_scale(ref, concat_file)
 
         ref_fit_file = os.path.join(workdir, "ref_for_model_fit.tre")
         with open(ref_fit_file, "w") as handle:

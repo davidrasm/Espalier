@@ -291,6 +291,7 @@ class ARGBuilder(object):
             logging.info("EM step: " + str(i + 1))
             logging.info("-" * 20)
 
+            ts = None
             step_completed = False
             failed_attempts = 0
             total_recs_added = 0
@@ -941,13 +942,22 @@ def add_rec_node(tree, attachment_edge, recomb_time, midpoint=False, tree_units=
 
     attachment_parent_node = attachment_edge.tail_node
     attachment_child_node = attachment_edge.head_node
-    deep_rooted = False
     if not attachment_parent_node:
-        logging.debug('Grafting recombinant node above root - deep rooting tree')
-        tree = TreeOps.add_deep_root(tree, min_root_height=recomb_time, tree_units=tree_units)
-        deep_rooted = True
-        attachment_parent_node = attachment_edge.tail_node
-        attachment_child_node = attachment_edge.head_node
+        logging.debug('Grafting recombinant node above root')
+        new_tree = dendropy.Tree(taxon_namespace=tree.taxon_namespace)
+        new_tree.is_rooted = True
+        if midpoint:
+            root_len = attachment_child_node.edge_length or 0.0
+            new_tree.seed_node.edge.length = root_len / 2.0
+            child_root = tree.seed_node
+            child_root.edge.length = root_len / 2.0
+            new_tree.seed_node.add_child(child_root)
+        else:
+            new_tree.seed_node.edge.length = 0.0
+            TreeOps.regraft_subtree(
+                tree, new_tree.seed_node, recomb_time, tree_units=tree_units
+            )
+        return new_tree
 
     attachment_edge_length = attachment_child_node.edge_length or 0.0
     attachment_parent_age = None
@@ -993,9 +1003,6 @@ def add_rec_node(tree, attachment_edge, recomb_time, midpoint=False, tree_units=
         TreeOps.regraft_subtree(
             child_subtree, graft_node, recomb_time, tree_units=tree_units
         )
-
-    if deep_rooted:
-        tree = TreeOps.remove_deep_root(tree)
 
     return tree
 

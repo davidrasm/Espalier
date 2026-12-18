@@ -747,3 +747,51 @@ def test_repair_node_times_synchronizes_pass2_stacked_chain_recombinant_twins():
     assert summary["n_events"] == 2
     assert summary["unpaired_recomb_node_ids"] == []
 
+
+def test_repair_node_times_does_not_merge_unrelated_non_adjacent_unpaired_recomb_parents():
+    """Regression for #29 Must-fix 2: Pass-3 fallback must not teleport unrelated non-adjacent parents."""
+    # Child 0 at t=0.25 has two unrelated unpaired recombinant parents:
+    #   r1(1) @ t=0.20 on [0, 100) under coalescent node p1(3) @ t=1.0
+    #   r2(2) @ t=5.00 on [200, 300) under root(4) @ t=6.0
+    # Because [0, 100) and [200, 300) are not breakpoint-adjacent (gap=100), r1 must
+    # NOT be linked to r2 or teleported to t=5.0.
+    node_df = pd.DataFrame(
+        [
+            {"flags": SAMPLE_FLAG, "time": 0.25, "population": -1, "metadata": "C"},
+            {"flags": RECOMBINANT_FLAG, "time": 0.20, "population": -1, "metadata": None},
+            {"flags": RECOMBINANT_FLAG, "time": 5.00, "population": -1, "metadata": None},
+            {"flags": 0, "time": 1.00, "population": -1, "metadata": None},
+            {"flags": 0, "time": 6.00, "population": -1, "metadata": None},
+        ]
+    )
+    edge_df = pd.DataFrame(
+        [
+            {"left": 0.0, "right": 100.0, "parent": 1, "child": 0},
+            {"left": 200.0, "right": 300.0, "parent": 2, "child": 0},
+            {"left": 0.0, "right": 100.0, "parent": 3, "child": 1},
+            {"left": 0.0, "right": 100.0, "parent": 4, "child": 3},
+            {"left": 200.0, "right": 300.0, "parent": 4, "child": 2},
+        ]
+    )
+
+    eps = 1e-3
+    repaired_df = Dendro2TSConverter.fix_time_constraints(edge_df, node_df, epsilon=eps)
+    times = repaired_df["time"].to_numpy()
+
+    assert times[1] == pytest.approx(0.25 + eps)
+    assert times[2] == pytest.approx(5.00)
+    assert times[3] == pytest.approx(1.00)
+    assert times[4] == pytest.approx(6.00)
+
+    tables = Dendro2TSConverter._build_tables_from_dfs(edge_df, node_df, 300.0)
+    repaired_tables, _, _ = ModernDendro2TSConverter.fix_time_constraints_vectorized(
+        tables, epsilon=eps
+    )
+    np.testing.assert_allclose(times, repaired_tables.nodes.time, rtol=0.0, atol=1e-15)
+    repaired_tables.sort()
+    ts = repaired_tables.tree_sequence()
+    summary = summarize_recombination_events(ts)
+    assert summary["n_events"] == 0
+    assert summary["unpaired_recomb_node_ids"] == [1, 2]
+
+

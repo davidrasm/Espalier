@@ -1028,3 +1028,117 @@ def test_add_rec_node_preserves_stacked_rec_to_rec_edge_lengths_and_twin_pairing
     assert summary["unpaired_recomb_node_ids"] == []
 
 
+def test_add_rec_node_above_root_preserves_existing_and_root_recomb_nodes():
+    """Regression for #29 Must-fix 1: root-edge recombination must not erase unifurcations."""
+    from Espalier import ModernDendro2TSConverter
+    from Espalier.ARGBuilder import add_rec_node
+    from Espalier.SCARLikelihood import SCAR
+
+    ns = dendropy.TaxonNamespace(["A", "B", "C"])
+    t = _tree("((A:1.0,B:1.0):1.0,C:2.0);", ns)
+
+    # First place a recombination node on leaf A at t=0.5.
+    leaf_a = t.find_node_with_taxon_label("A")
+    t = add_rec_node(t, leaf_a.edge, 0.5, tree_units="dated")
+    # Then place a second recombination node above the root at t=2.5.
+    t = add_rec_node(t, t.seed_node.edge, 2.5, tree_units="dated")
+
+    unifurcations = [nd for nd in t.postorder_internal_node_iter() if len(nd.child_nodes()) == 1]
+    assert len(unifurcations) == 2
+    calc_consistent_node_ages(t, tree_units="dated")
+    assert sorted(round(float(nd.age), 6) for nd in unifurcations) == [0.5, 2.5]
+
+    # Must convert cleanly through ModernDendro2TSConverter and evaluate finite SCAR likelihood.
+    t_other = _tree("((A:1.0,B:1.0):1.0,C:2.0);", ns)
+    leaf_a2 = t_other.find_node_with_taxon_label("A")
+    t_other = add_rec_node(t_other, leaf_a2.edge, 0.5, tree_units="dated")
+    t_other = add_rec_node(t_other, t_other.seed_node.edge, 2.5, tree_units="dated")
+    ts = ModernDendro2TSConverter.convert([t, t_other], [(0, 100), (100, 200)], tree_units="dated")
+    scar = SCAR(1e-3, [[0]], 1.0, 200, bounds=(0.0, 1.0))
+    nll = scar.compute_neg_log_like(1e-3, ts)
+    assert np.isfinite(nll)
+
+    # Also check midpoint=True root-edge placement.
+    t_mid = _tree("((A:1.0,B:1.0):1.0,C:2.0);", ns)
+    t_mid.seed_node.edge.length = 0.8
+    t_mid = add_rec_node(t_mid, t_mid.seed_node.edge, 0.0, midpoint=True, tree_units="dated")
+    assert len(t_mid.seed_node.child_nodes()) == 1
+    assert t_mid.seed_node.edge.length == pytest.approx(0.4)
+    assert t_mid.seed_node.child_nodes()[0].edge.length == pytest.approx(0.4)
+
+
+def test_maf_4cut_mismatched_leafset_fallback_does_not_crash():
+    """Regression for #29 Must-fix 3: mismatched-leafset trees must not crash with AttributeError."""
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D"])
+    t1 = _tree("((A:1,B:1):1,C:2);", ns)
+    t2 = _tree("((A:1,B:1):1,(C:1,D:1):1);", ns)
+    forest = MAF.get_maf_4cut(t1, t2)
+    assert len(forest) >= 1
+
+
+def test_run_em_resets_ts_each_iteration_and_restores_last_successful_ts(tmp_path, monkeypatch):
+    """Regression for #29 Should-fix 5: failed later EM iteration must flag used_last_successful_ts."""
+    from Espalier import ModernDendro2TSConverter
+    from Espalier.ARGBuilder import _get_rSPR_array
+    from Espalier.SCARLikelihood import SCAR
+
+    ns = dendropy.TaxonNamespace(["A", "B", "C", "D"])
+    t1 = _tree("((A:1.0,B:1.0):1.0,(C:1.0,D:1.0):1.0);", ns)
+    t2 = _tree("((A:1.0,C:1.0):1.0,(B:1.0,D:1.0):1.0);", ns)
+
+    fasta = ">A\nACGTACGTAC\n>B\nACGTACGTAC\n>C\nACGTACGTAC\n>D\nACGTACGTAC\n"
+    s1 = tmp_path / "s1.fa"
+    s2 = tmp_path / "s2.fa"
+    s1.write_text(fasta)
+    s2.write_text(fasta)
+    f1 = tmp_path / "t1.tre"
+    f2 = tmp_path / "t2.tre"
+    t1.write(path=str(f1), schema="newick", suppress_rooting=True)
+    t2.write(path=str(f2), schema="newick", suppress_rooting=True)
+
+    from Espalier.RAxML import RAxMLRunner
+
+    raxml = RAxMLRunner(temp_dir=str(tmp_path))
+    rec = Reconciler(raxml, temp_dir=str(tmp_path), tree_units="dated")
+    argb = ARGBuilder(rec, raxml, temp_dir=str(tmp_path), seed=7, tree_units="dated")
+    trellis = [
+        dendropy.TreeList([t1], taxon_namespace=ns),
+        dendropy.TreeList([t2], taxon_namespace=ns),
+    ]
+    sources = [["ML"], ["ML"]]
+    likes = [[-10.0], [-10.0]]
+    rspr = _get_rSPR_array(trellis)
+
+    def _stub_bundle(self, local_tree_files, seq_files, ref, reuse_trellis=True):
+        self._get_genome_segments(seq_files)
+        return self._clone_trellis(trellis, sources) + (likes, rspr)
+
+    monkeypatch.setattr(ARGBuilder, "_get_or_build_trellis_bundle", _stub_bundle)
+
+    calls = {"n": 0}
+
+    def _flaky_converter(tree_path, tree_intervals, tree_units="substitutions"):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ModernDendro2TSConverter.convert(tree_path, tree_intervals, tree_units=tree_units)
+        raise RuntimeError("forced conversion failure on iteration 2")
+
+    scar = SCAR(1e-3, [[0]], 1.0, 20, bounds=(0.0, 1.0))
+    ts, _rate, n_events, diagnostics = argb.run_EM(
+        [str(f1), str(f2)],
+        [str(s1), str(s2)],
+        t1,
+        scar,
+        iters=2,
+        max_attempts=2,
+        return_diagnostics=True,
+        ts_converter=_flaky_converter,
+        ts_converter_name="flaky",
+    )
+    assert ts is not None
+    assert diagnostics["used_last_successful_ts"] is True
+    assert diagnostics["ts_conversion_failures"] == 2
+    assert n_events == diagnostics["structural_recombination_events"]
+
+
+

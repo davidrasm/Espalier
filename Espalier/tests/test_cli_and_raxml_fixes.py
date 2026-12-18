@@ -21,6 +21,7 @@ from Espalier import MAF
 from Espalier import RAxML as RAxMLModule
 from Espalier import SPRTester as SPRTesterModule
 from Espalier import espalier as espalier_cli
+from Espalier.ARGNodeTypes import RECOMBINANT_FLAG
 from Espalier.RAxML import RAxMLRunner
 from Espalier.Reassortment import find_matching_tree
 from Espalier.Reconciler import ReconciledTree
@@ -731,8 +732,8 @@ def test_map_recombinations_to_segments_reuses_segment_lengths_without_reparsing
 def test_extract_recombination_info_uses_zero_copy_arrays_and_supports_tables_fallback(tmp_path, monkeypatch):
     tables = tskit.TableCollection(100)
     s0 = tables.nodes.add_row(flags=tskit.NODE_IS_SAMPLE, time=0.0)
-    r_left = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=1.5)
-    r_right = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=1.5)
+    r_left = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=1.5)
+    r_right = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=1.5)
     root = tables.nodes.add_row(flags=0, time=3.0)
     tables.edges.add_row(0, 50, r_left, s0)
     tables.edges.add_row(50, 100, r_right, s0)
@@ -1252,12 +1253,12 @@ def test_extract_recombination_info_handles_multi_breakpoint_events_zero_copy(tm
     # Single child lineage s0 with 3 distinct recombination timestamps (6 recombinant nodes -> 3 events).
     tables = tskit.TableCollection(400.0)
     s0 = tables.nodes.add_row(flags=tskit.NODE_IS_SAMPLE, time=0.0)
-    r1a = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=1.0)
-    r1b = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=1.0)
-    r2a = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=2.0)
-    r2b = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=2.0)
-    r3a = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=3.0)
-    r3b = tables.nodes.add_row(flags=RunArgAnalysis.RECOMBINANT_FLAG, time=3.0)
+    r1a = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=1.0)
+    r1b = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=1.0)
+    r2a = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=2.0)
+    r2b = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=2.0)
+    r3a = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=3.0)
+    r3b = tables.nodes.add_row(flags=RECOMBINANT_FLAG, time=3.0)
     root = tables.nodes.add_row(flags=0, time=5.0)
 
     tables.edges.add_row(0.0, 100.0, r1a, s0)
@@ -1374,3 +1375,45 @@ def test_depth_300_ladder_tree_avoids_recursion_error_in_raxml_sprtester_and_can
     assert canonical_ts is not None
     assert canonical_ts.num_samples == 300
     assert canonical_ts.time_units == "uncalibrated"
+
+
+def test_write_tip_dates_and_get_raxml_tree_preserve_underscores_unquoted(tmp_path, monkeypatch):
+    """Regression for #29 Must-fix 4: underscore labels stay unquoted/intact for LSD."""
+    from Espalier import Utils
+
+    def _fake_run(cmd, **kwargs):
+        prefix_idx = cmd.index("--prefix") + 1
+        prefix = cmd[prefix_idx]
+        Path(f"{prefix}.raxml.bestTree").write_text(
+            "((virus_A_1:0.1,virus_B_2:0.2):0.1,virus_C_3:0.3,virus_D_4:0.4);\n"
+        )
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr(RAxMLModule.subprocess, "run", _fake_run)
+
+    seq_file = tmp_path / "aln.fasta"
+    seq_file.write_text(
+        ">virus_A_1\nACGT\n>virus_B_2\nACGA\n>virus_C_3\nAGGT\n>virus_D_4\nTGCA\n"
+    )
+    out_tree = tmp_path / "ml.tre"
+
+    runner = RAxMLRunner(raxml_path="fake-raxml", temp_dir=str(tmp_path))
+    runner.get_raxml_tree(str(seq_file), str(out_tree), parse_model=False, root=True)
+
+    tree_text = out_tree.read_text()
+    for name in ("virus_A_1", "virus_B_2", "virus_C_3", "virus_D_4"):
+        assert name in tree_text
+        assert f"'{name}'" not in tree_text
+
+    date_file = tmp_path / "dates.txt"
+    Utils.write_tip_dates(str(out_tree), str(date_file))
+    lines = date_file.read_text().strip().splitlines()
+    assert lines[0] == "4"
+    parsed_taxa = {}
+    for line in lines[1:]:
+        fields = line.split("\t")
+        assert len(fields) == 2
+        assert " " not in fields[0]
+        parsed_taxa[fields[0]] = float(fields[1])
+    assert set(parsed_taxa) == {"virus_A_1", "virus_B_2", "virus_C_3", "virus_D_4"}
+

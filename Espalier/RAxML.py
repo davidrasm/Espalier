@@ -527,7 +527,13 @@ class RAxMLRunner(object):
                 tree.prune_taxa_with_labels([outgroup_taxon])
             else:
                 reroot_at_midpoint_preserving_taxa(tree)
-            tree.write(path=str(tree_file), schema='newick', suppress_annotations=True, suppress_rooting=True)
+            tree.write(
+                path=str(tree_file),
+                schema='newick',
+                suppress_annotations=True,
+                suppress_rooting=True,
+                unquoted_underscores=True,
+            )
 
     def get_dated_raxml_tree(self,seq_file,tree_file,tip_date_file,rate_file,dirty=True,parse_model=True,root=True,outgroup_taxon=None):
         

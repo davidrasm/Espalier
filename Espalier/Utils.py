@@ -64,6 +64,7 @@ def write_tip_dates(tree_file,date_file):
             schema="newick",
             rooting="default-rooted",
             taxon_namespace=taxa,
+            preserve_underscores=True,
         )
     tip_date_dict = {tx: 0.0 for tx in taxa.labels()}
     with open(date_file, "w") as txt:

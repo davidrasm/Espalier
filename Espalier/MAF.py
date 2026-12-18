@@ -202,7 +202,7 @@ def _get_maf_4cut_fallback(ref, alt, plot=False):
         edge_C = edge_cut_list[1]
 
         ref_edge_A = ref_bipartition_dict.get(edge_A.leafset_bitmask, None)
-        if ref_edge_A is None:
+        if ref_edge_A is None or ref_edge_A.tail_node is None:
             discordant_edge.concordant = True
             discordant_edge.head_node.concordant = True
             discordant = any(not e.concordant for e in alt.postorder_edge_iter())
@@ -484,7 +484,7 @@ def get_maf_4cut(ref_in, alt_in, plot=False):
 
         # Get sibling edge B in REF and verify full subtree concordance in ALT
         ref_edge_A = ref_mask_edge.get(edge_A._maf_mask, None)
-        if ref_edge_A is None:
+        if ref_edge_A is None or ref_edge_A.tail_node is None:
             discordant_edge.concordant = True
             discordant_edge.head_node.concordant = True
             discordant_count -= 1
