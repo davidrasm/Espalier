@@ -23,6 +23,8 @@ import dendropy
 from Bio import SeqIO
 from Bio.SeqRecord import SeqRecord
 
+from Espalier import TreeOps
+
 ANALYSIS_MODE_RECOMBINATION = "recombination"
 ANALYSIS_MODE_REASSORTMENT = "reassortment"
 ANALYSIS_MODES = {
@@ -334,39 +336,6 @@ def _write_normalized_alignment(segment_data: SegmentData, selected_labels: Sequ
     SeqIO.write(normalized_records, output_file, "fasta")
 
 
-def _sort_children_canonically(tree: dendropy.Tree) -> None:
-    """Sort children of multifurcating nodes canonically by descendant tip labels (iterative)."""
-    tip_labels = {}
-    for node in tree.postorder_node_iter():
-        if node.is_leaf():
-            label = node.taxon.label if node.taxon is not None else (node.label or "")
-            tip_labels[node] = (str(label),)
-        else:
-            children = node.child_nodes()
-            if len(children) > 2:
-                children.sort(key=lambda ch: (len(tip_labels[ch]), tip_labels[ch]))
-                node.set_child_nodes(children)
-            tip_labels[node] = tuple(sorted(lbl for ch in children for lbl in tip_labels[ch]))
-
-
-def _resolve_polytomies_deterministically(
-    tree: dendropy.Tree,
-    min_branch_length: float = 1e-9,
-) -> bool:
-    """Deterministically resolve multifurcations (>2 children) in place."""
-    if not any(len(node.child_nodes()) > 2 for node in tree.postorder_internal_node_iter()):
-        return False
-    existing_nodes = set(tree.postorder_node_iter())
-    _sort_children_canonically(tree)
-    tree.resolve_polytomies(limit=2, update_bipartitions=False)
-    if min_branch_length > 0.0:
-        for node in tree.postorder_node_iter():
-            if node not in existing_nodes and node.edge is not None:
-                if node.edge.length is None or node.edge.length < min_branch_length:
-                    node.edge.length = min_branch_length
-    return True
-
-
 def _write_normalized_tree(segment_data: SegmentData, selected_labels: Sequence[str], output_file: str) -> None:
     tree = _load_tree(segment_data.tree_file)
     selected_set = set(selected_labels)
@@ -378,7 +347,7 @@ def _write_normalized_tree(segment_data: SegmentData, selected_labels: Sequence[
     if taxa_to_remove:
         tree.prune_taxa(taxa_to_remove)
     tree.suppress_unifurcations()
-    _resolve_polytomies_deterministically(tree, min_branch_length=1e-9)
+    TreeOps.resolve_polytomies_deterministically(tree, min_branch_length=1e-9)
     tree.write(
         path=output_file,
         schema="newick",

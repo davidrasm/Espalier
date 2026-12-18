@@ -27,21 +27,6 @@ from Espalier.TreeTime import reroot_at_midpoint_preserving_taxa
 _RAXML_FORCE_FLAGS = "msa_allgaps,perf_threads"
 
 
-def _sort_children_canonically(tree):
-    """Sort children of multifurcating nodes canonically by descendant tip labels (iterative)."""
-    tip_labels = {}
-    for node in tree.postorder_node_iter():
-        if node.is_leaf():
-            label = node.taxon.label if node.taxon is not None else (node.label or "")
-            tip_labels[node] = (str(label),)
-        else:
-            children = node.child_nodes()
-            if len(children) > 2:
-                children.sort(key=lambda ch: (len(tip_labels[ch]), tip_labels[ch]))
-                node.set_child_nodes(children)
-            tip_labels[node] = tuple(sorted(lbl for ch in children for lbl in tip_labels[ch]))
-
-
 def serialize_tree_for_raxml(tree, min_branch_length=1e-9, branch_scale=1.0):
     """Serialize a DendroPy tree to RAxML-safe Newick without mutating it.
 
@@ -55,18 +40,13 @@ def serialize_tree_for_raxml(tree, min_branch_length=1e-9, branch_scale=1.0):
     has_unifurcation = any(
         len(node.child_nodes()) == 1 for node in tree.postorder_internal_node_iter()
     )
-    has_multifurcation = any(
-        len(node.child_nodes()) > 2 for node in tree.postorder_internal_node_iter()
-    )
+    has_multifurcation = TreeOps.has_polytomy(tree)
     needs_clone = has_unifurcation or has_multifurcation
     target = TreeOps.clone_tree(tree) if needs_clone else tree
     if has_unifurcation:
         target.suppress_unifurcations(update_bipartitions=False)
-    if has_multifurcation or any(
-        len(node.child_nodes()) > 2 for node in target.postorder_internal_node_iter()
-    ):
-        _sort_children_canonically(target)
-        target.resolve_polytomies(limit=2, update_bipartitions=False)
+    if has_multifurcation or TreeOps.has_polytomy(target):
+        TreeOps.resolve_polytomies_deterministically(target)
 
     adjusted = []
     try:

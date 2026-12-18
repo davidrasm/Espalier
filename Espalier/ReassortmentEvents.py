@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 
 import dendropy
 
-from Espalier import MAF
+from Espalier import MAF, TreeOps
 
 
 TaxonTuple = Tuple[str, ...]
@@ -342,110 +342,6 @@ def _numeric_suffix(value: str) -> Tuple[str, int]:
     if suffix.isdigit():
         return prefix, int(suffix)
     return value, -1
-
-
-def _segment_set_events_from_clusters(
-    event_clusters: Sequence[Dict[str, object]],
-    topology_groups: Sequence[Dict[str, object]],
-    segment_names: Sequence[str],
-) -> List[Dict[str, object]]:
-    """
-    Project pairwise MAF clusters onto order-invariant segment-set splits.
-
-    Each pairwise MAF observation says that two topology groups sit on opposite
-    sides of the same event signature. A bipartite coloring over those
-    observations gives the maximal segment sets supporting that signature.
-    """
-
-    topology_group_lookup = {
-        group["group_id"]: group
-        for group in topology_groups
-    }
-    segment_set_events = []
-
-    for cluster in event_clusters:
-        adjacency: Dict[str, set] = {}
-        for observation in cluster["observations"]:
-            group_a, group_b = observation["topology_group_ids"]
-            adjacency.setdefault(group_a, set()).add(group_b)
-            adjacency.setdefault(group_b, set()).add(group_a)
-
-        visited = set()
-        ordered_starts = sorted(adjacency, key=_numeric_suffix)
-        emitted_component_index = 0
-        for start in ordered_starts:
-            if start in visited:
-                continue
-            emitted_component_index += 1
-
-            colors = {start: 0}
-            queue = deque([start])
-            visited.add(start)
-            ambiguous = False
-
-            while queue:
-                group_id = queue.popleft()
-                for neighbor_id in sorted(adjacency[group_id], key=_numeric_suffix):
-                    expected_color = 1 - colors[group_id]
-                    if neighbor_id not in colors:
-                        colors[neighbor_id] = expected_color
-                        visited.add(neighbor_id)
-                        queue.append(neighbor_id)
-                    elif colors[neighbor_id] != expected_color:
-                        ambiguous = True
-
-            component_groups = set(colors)
-            component_observation_count = sum(
-                1
-                for observation in cluster["observations"]
-                if observation["topology_group_ids"][0] in component_groups
-                and observation["topology_group_ids"][1] in component_groups
-            )
-
-            side_a_ids = [group_id for group_id, color in colors.items() if color == 0]
-            side_b_ids = [group_id for group_id, color in colors.items() if color == 1]
-            side_a = _side_from_topology_groups(
-                side_a_ids,
-                topology_group_lookup,
-                segment_names,
-            )
-            side_b = _side_from_topology_groups(
-                side_b_ids,
-                topology_group_lookup,
-                segment_names,
-            )
-            split = _canonical_segment_set_split(side_a, side_b)
-            segment_indexes = sorted(
-                {
-                    index
-                    for side in split
-                    for index in side["segment_indexes"]
-                }
-            )
-
-            segment_set_events.append(
-                {
-                    "segment_set_event_id": (
-                        f"segment_set_event_{len(segment_set_events) + 1}"
-                    ),
-                    "source_maf_event_cluster_ids": [cluster["cluster_id"]],
-                    "source_maf_event_cluster_count": 1,
-                    "moved_taxa": cluster["moved_taxa"],
-                    "attachment_contexts": cluster["attachment_contexts"],
-                    "segment_set_split": split,
-                    "segment_indexes": segment_indexes,
-                    "segment_names": [
-                        segment_names[index]
-                        for index in segment_indexes
-                    ],
-                    "topology_group_ids": sorted(colors, key=_numeric_suffix),
-                    "bipartite_segment_split": not ambiguous,
-                    "pairwise_observation_count": component_observation_count,
-                    "component_index": emitted_component_index,
-                }
-            )
-
-    return segment_set_events
 
 
 def _build_canonical_mst(
@@ -804,7 +700,6 @@ def cluster_reassortment_events(
     }
 
     pair_cuts: Dict[Tuple[int, int], Tuple[TaxonTuple, ...]] = {}
-    pair_events_map: Dict[Tuple[int, int], List[PairwiseMAFEvent]] = {}
     pairwise_comparisons = []
 
     for i in range(n_groups):
@@ -829,8 +724,6 @@ def cluster_reassortment_events(
                 )
                 for component_index, moved_taxa in enumerate(cuts)
             ]
-            pair_events_map[(i, j)] = pair_events
-            pair_events_map[(j, i)] = pair_events
             pairwise_comparisons.append(
                 {
                     "topology_group_ids": [group_a["group_id"], group_b["group_id"]],
@@ -867,7 +760,7 @@ def cluster_reassortment_events(
         peeled_cache = _TreeTaxaCache()
         peeled_trees = []
         for tree in group_trees:
-            cloned = tree.clone(depth=2)
+            cloned = TreeOps.clone_tree(tree)
             cloned.retain_taxa_with_labels(keep_taxa)
             peeled_trees.append(cloned)
 

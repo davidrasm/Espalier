@@ -66,6 +66,51 @@ def clone_tree_list(trees):
         taxon_namespace=getattr(trees, "taxon_namespace", None),
     )
 
+
+def has_polytomy(tree):
+    """Return True if any internal node in ``tree`` has more than 2 children."""
+    if tree is None or tree.seed_node is None:
+        return False
+    return any(len(nd.child_nodes()) > 2 for nd in tree.postorder_internal_node_iter())
+
+
+def _sort_multifurcating_children_canonically(tree):
+    """Iteratively sort children of multifurcating (>2) nodes by descendant tip labels."""
+    tip_labels = {}
+    for node in tree.postorder_node_iter():
+        if node.is_leaf():
+            label = node.taxon.label if node.taxon is not None else (node.label or "")
+            tip_labels[node] = (str(label),)
+        else:
+            children = node.child_nodes()
+            if len(children) > 2:
+                children.sort(key=lambda ch: (len(tip_labels[ch]), tip_labels[ch]))
+                node.set_child_nodes(children)
+            tip_labels[node] = tuple(sorted(lbl for ch in children for lbl in tip_labels[ch]))
+
+
+def resolve_polytomies_deterministically(tree, min_branch_length=0.0, clone=False):
+    """Deterministically resolve multifurcations (>2 children).
+
+    Returns ``tree`` unchanged when already binary. When multifurcations exist,
+    clones first if ``clone=True``, canonically sorts children of multifurcating
+    nodes by descendant tip labels, resolves to strictly binary via DendroPy,
+    and clamps newly introduced internal edges to ``min_branch_length`` when > 0.
+    """
+    if not has_polytomy(tree):
+        return tree
+    target = clone_tree(tree) if clone else tree
+    existing_nodes = set(target.postorder_node_iter()) if min_branch_length > 0.0 else None
+    _sort_multifurcating_children_canonically(target)
+    target.resolve_polytomies(limit=2, update_bipartitions=False)
+    if min_branch_length > 0.0:
+        min_bl = float(min_branch_length)
+        for node in target.postorder_node_iter():
+            if node not in existing_nodes and node.edge is not None:
+                if node.edge.length is None or node.edge.length < min_bl:
+                    node.edge.length = min_bl
+    return target
+
 def extract_subtree(tree,node):
     
     """

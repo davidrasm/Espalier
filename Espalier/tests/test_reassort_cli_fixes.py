@@ -535,6 +535,78 @@ def test_apply_order_invariant_rate_estimate_whole_genome_per_boundary_and_zero_
     assert "--rec-rate-upper" in caplog.text
 
 
+def test_apply_order_invariant_rate_estimate_k2_bounds_single_segment_arg_fallback_and_mle_log(caplog):
+    # 1. K = 2 near upper bound: bounds=(0.0, 3.0), L=1.0, k=2 -> per_boundary_rate=2.0 (interior),
+    #    genome_exposure = 0.5 * 1.0 = 0.5 -> genome_rate = 4.0 MUST NOT clip at 3.0!
+    t_unit = _tree("((A:0.2,B:0.2):0.1,(C:0.2,D:0.2):0.1);")  # length == 1.0
+    assert t_unit.length() == pytest.approx(1.0)
+    scar_k2 = BoundarySCAR(0.1, [[0]], 1.0, 200, [100], bounds=(0.0, 3.0))
+    diag_k2 = {"estimate_status": "interior", "scar_mle_rate": 0.95}
+    caplog.clear()
+    caplog.set_level(logging.INFO)
+    rate_k2 = RunArgAnalysis.apply_order_invariant_rate_estimate(
+        scar_k2,
+        ts=object(),
+        cluster_summary={"segment_set_event_count": 2},
+        diagnostics=diag_k2,
+        mle_rate=0.238,  # simulated overwritten moment rate from run_EM
+        argb=SimpleNamespace(last_clean_tree_path=[t_unit, t_unit]),
+    )
+    assert rate_k2 == pytest.approx(2.0)
+    assert diag_k2["estimate_status"] == "interior"
+    assert diag_k2["estimated_genome_rate"] == pytest.approx(4.0)
+    assert diag_k2["scar_mle_rate"] == pytest.approx(0.95)
+    # Log must report actual scar_mle_rate (0.95), NOT the overwritten mle_rate arg (0.238).
+    assert "ARG-based MLE was 0.95" in caplog.text
+    assert "0.238" not in caplog.text
+
+    # Above upper bound for K = 2 (k=4, L=1.0): both per-boundary (3.0) and genome (6.0) clip together.
+    diag_k2_hi = {}
+    rate_k2_hi = RunArgAnalysis.apply_order_invariant_rate_estimate(
+        scar_k2,
+        ts=object(),
+        cluster_summary={"segment_set_event_count": 4},
+        diagnostics=diag_k2_hi,
+        mle_rate=0.95,
+        argb=SimpleNamespace(last_clean_tree_path=[t_unit, t_unit]),
+    )
+    assert rate_k2_hi == pytest.approx(3.0)
+    assert diag_k2_hi["estimated_genome_rate"] == pytest.approx(6.0)
+    assert diag_k2_hi["estimate_status"] == "hit_upper_bound"
+
+    # 2. Single-segment clean_tree_path (n_segments=1): obs_factor == 0 -> returns None safely.
+    diag_single = {}
+    rate_single = RunArgAnalysis.apply_order_invariant_rate_estimate(
+        scar_k2,
+        ts=object(),
+        cluster_summary={"segment_set_event_count": 0},
+        diagnostics=diag_single,
+        mle_rate=0.1,
+        argb=SimpleNamespace(last_clean_tree_path=[t_unit]),
+    )
+    assert rate_single is None
+
+    # 3. Fallback when clean_tree_path is None (uses ts via scar_model.compute_recomb_exposure).
+    class _ScarWithArgExposure(BoundarySCAR):
+        def compute_recomb_exposure(self, _ts):
+            return 1.0  # K = 2 -> mean_len = 1.0, genome_exp = 0.5
+
+    scar_fb = _ScarWithArgExposure(0.1, [[0]], 1.0, 200, [100], bounds=(0.0, 3.0))
+    diag_fb = {}
+    rate_fb = RunArgAnalysis.apply_order_invariant_rate_estimate(
+        scar_fb,
+        ts=object(),
+        cluster_summary={"segment_set_event_count": 2},
+        diagnostics=diag_fb,
+        mle_rate=0.5,
+        argb=SimpleNamespace(last_clean_tree_path=None),
+    )
+    assert rate_fb == pytest.approx(2.0)
+    assert diag_fb["exposure_source"] == "reported_arg"
+    assert diag_fb["estimated_genome_rate"] == pytest.approx(4.0)
+    assert diag_fb["estimate_status"] == "interior"
+
+
 @pytest.mark.parametrize("unit", ["dated", "generations"])
 def test_dated_and_generations_without_trees_fail_fast_unless_preflight_only(tmp_path, monkeypatch, unit):
     aln_dir = tmp_path / "alns"

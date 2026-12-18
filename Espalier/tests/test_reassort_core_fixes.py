@@ -931,7 +931,7 @@ def test_recombination_mode_behavior_and_monkeypatch_sentinels_unchanged(tmp_pat
 # ---------------------------------------------------------------------------
 
 
-def test_symmetric_rspr_array_caches_unordered_pairs_and_matches_min_direction():
+def test_symmetric_spr_dist_and_recombination_rspr_array_separation(tmp_path):
     ns = dendropy.TaxonNamespace(list("ABCDEFGH"))
     t1 = _tree(
         "((((A:0.1,B:0.1):0.1,C:0.2):0.1,(D:0.1,E:0.1):0.2):0.1,((F:0.1,G:0.1):0.1,H:0.2):0.2);",
@@ -946,19 +946,186 @@ def test_symmetric_rspr_array_caches_unordered_pairs_and_matches_min_direction()
         ns,
     )
 
-    arr = ARGBuilderMod._get_rSPR_array([[t1, t2, t3], [t1, t2, t3]])
-    mat = arr[1]
-    assert mat.shape == (3, 3)
-    # Matrix must be strictly symmetric with zero diagonal and equal min(d(i,j), d(j,i)).
-    assert np.array_equal(mat, mat.T)
-    assert np.all(np.diag(mat) == 0.0)
+    # 1. _symmetric_spr_dist returns exact min(d(i, j), d(j, i)) and caches by unordered key.
+    cache = {}
     trees = [t1, t2, t3]
     for i in range(3):
-        for j in range(i + 1, 3):
-            expected = float(min(MAF.get_spr_dist(trees[i], trees[j]), MAF.get_spr_dist(trees[j], trees[i])))
-            assert mat[i, j] == expected
-            assert mat[j, i] == expected
+        for j in range(3):
+            d_ij = ARGBuilderMod._symmetric_spr_dist(trees[i], trees[j], topo_cache=cache)
+            d_ji = ARGBuilderMod._symmetric_spr_dist(trees[j], trees[i], topo_cache=cache)
+            assert d_ij == d_ji
+            if i == j:
+                assert d_ij == 0.0
+            else:
+                expected = float(
+                    min(MAF.get_spr_dist(trees[i], trees[j]), MAF.get_spr_dist(trees[j], trees[i]))
+                )
+                assert d_ij == expected
+    assert len(cache) == 3  # exactly C(3, 2) unordered topology pairs
+
+    # 2. _get_rSPR_array preserves exact legacy 1-directional MAF.get_spr_dist(tree_i, tree_j)
+    #    for recombination mode (boundary_mode=False) and keeps _ORIG_GET_RSPR_ARRAY intact.
+    arr = ARGBuilderMod._get_rSPR_array([[t1, t2, t3], [t1, t2, t3]])
+    mat = arr[1]
+    for i in range(3):
+        for j in range(3):
+            expected_1dir = 0.0 if i == j else float(MAF.get_spr_dist(trees[i], trees[j]))
+            assert mat[i, j] == expected_1dir
     assert _ORIG_GET_RSPR_ARRAY is ARGBuilderMod._get_rSPR_array
+
+    # 3. _get_or_build_trellis_bundle skips eager _get_rSPR_array when boundary_mode=True (unpatched),
+    #    while still populating rSPR_array when boundary_mode=False.
+    ns4 = dendropy.TaxonNamespace(list("ABCD"))
+    tr_a = _tree("((A:0.1,B:0.1):0.1,(C:0.1,D:0.1):0.1);", ns4)
+    tr_b = _tree("((A:0.1,C:0.1):0.1,(B:0.1,D:0.1):0.1);", ns4)
+    f0, f1 = tmp_path / "s0.tre", tmp_path / "s1.tre"
+    s0, s1 = tmp_path / "s0.fa", tmp_path / "s1.fa"
+    tr_a.write(path=str(f0), schema="newick", suppress_rooting=True)
+    tr_b.write(path=str(f1), schema="newick", suppress_rooting=True)
+    s0.write_text("".join(f">{tx}\nAAAA\n" for tx in "ABCD"))
+    s1.write_text("".join(f">{tx}\nTTTT\n" for tx in "ABCD"))
+
+    class _MinRAxML:
+        model = "GTR"
+        precision = 6
+
+        def get_site_likelihoods_batch(self, ts, _sf, **_kw):
+            return [np.full(4, -1.0) for _ in ts]
+
+        def get_tree_likelihoods_batch(self, ts, _sf, **_kw):
+            return [-4.0 for _ in ts]
+
+    raxml = _MinRAxML()
+    rec = Reconciler(raxml, temp_dir=str(tmp_path))
+    argb = ARGBuilder(rec, raxml, max_sample_size=4, temp_dir=str(tmp_path))
+    _, _, _, rspr_bnd = argb._get_or_build_trellis_bundle(
+        [str(f0), str(f1)], [str(s0), str(s1)], tr_a, reuse_trellis=False, boundary_mode=True
+    )
+    assert rspr_bnd is None
+    _, _, _, rspr_rec = argb._get_or_build_trellis_bundle(
+        [str(f0), str(f1)], [str(s0), str(s1)], tr_a, reuse_trellis=False, boundary_mode=False
+    )
+    assert rspr_rec is not None and rspr_rec[1].shape[0] > 0
+
+
+def test_select_boundary_tree_path_k1_k2_viterbi_parity_and_nan_safety():
+    """Verify _select_boundary_tree_path handles K=1, K=2 exact 1D-Viterbi match, and NaN/Inf logL."""
+    from Espalier.Viterbi import viterbi
+
+    Segment = namedtuple("Segment", "start end length")
+    ns = dendropy.TaxonNamespace(list("ABCD"))
+    t_a = _tree("((A:1.0,B:1.0):1.0,(C:1.0,D:1.0):1.0);", ns)
+    t_b = _tree("((A:1.0,C:1.0):1.0,(B:1.0,D:1.0):1.0);", ns)
+    t_c = _tree("((A:1.0,D:1.0):1.0,(B:1.0,C:1.0):1.0);", ns)
+
+    builder = ARGBuilder(reconciler=None, raxml=None, max_sample_size=4)
+
+    # 1. K = 1 picks highest finite likelihood (ignoring NaN).
+    path_k1, opt_k1 = builder._select_boundary_tree_path(
+        [[t_a, t_b]], [[float("nan"), -12.0]], rec_rate=0.1
+    )
+    assert opt_k1 == [1]
+    assert _rooted_topology_key(path_k1[0]) == _rooted_topology_key(t_b)
+
+    # 2. K = 2 matches 1D Viterbi exactly on finite likelihoods.
+    trellis_k2 = [[t_a, t_b, t_c], [t_a, t_b, t_c]]
+    likes_k2 = [[-10.0, -11.2, -15.0], [-11.5, -10.0, -14.0]]
+    builder.segments = [Segment(0, 100, 100), Segment(100, 200, 100)]
+    rspr_k2 = ARGBuilderMod._get_rSPR_array(trellis_k2)
+    trans_log = builder._get_recomb_trans_probs(
+        trellis_k2, rec_rate=0.05, rSPR_array=rspr_k2, boundary_mode=True, return_log=True
+    )
+    _vit_path, vit_opt = viterbi(trellis_k2, trans_log, likes_k2, log_trans=True)
+    _sym_path, sym_opt = builder._select_boundary_tree_path(trellis_k2, likes_k2, rec_rate=0.05)
+    assert sym_opt == list(vit_opt)
+
+    # 3. NaN / +inf / -inf candidates NEVER beat valid finite candidates (K=2 and K=3).
+    _, opt_nan_k2 = builder._select_boundary_tree_path(
+        [[t_a, t_b], [t_a, t_b]],
+        [[float("nan"), -10.0], [float("inf"), -10.0]],
+        rec_rate=0.1,
+    )
+    assert opt_nan_k2 == [1, 1]
+
+    _, opt_nan_k3 = builder._select_boundary_tree_path(
+        [[t_a, t_b], [t_a, t_b], [t_a, t_b]],
+        [[float("nan"), -10.0], [-10.0, float("nan")], [float("-inf"), -10.0]],
+        rec_rate=0.1,
+    )
+    assert opt_nan_k3 == [1, 0, 1]
+
+
+def test_instance_level_trans_probs_monkeypatch_works_for_reconstruct_and_em(tmp_path):
+    """Instance-level 2-arg _get_recomb_trans_probs stubs must not crash with TypeError."""
+    from types import SimpleNamespace
+
+    ns = dendropy.TaxonNamespace(list("ABCD"))
+    t_a = _tree("((A:0.1,B:0.1):0.1,(C:0.1,D:0.1):0.1);", ns)
+    t_b = _tree("((A:0.1,C:0.1):0.1,(B:0.1,D:0.1):0.1);", ns)
+    f0, f1 = tmp_path / "m0.tre", tmp_path / "m1.tre"
+    s0, s1 = tmp_path / "m0.fa", tmp_path / "m1.fa"
+    t_a.write(path=str(f0), schema="newick", suppress_rooting=True)
+    t_b.write(path=str(f1), schema="newick", suppress_rooting=True)
+    s0.write_text("".join(f">{tx}\nAAAA\n" for tx in "ABCD"))
+    s1.write_text("".join(f">{tx}\nTTTT\n" for tx in "ABCD"))
+
+    class _StubRAxML:
+        model = "GTR"
+        precision = 6
+
+        def get_site_likelihoods_batch(self, ts, _sf, **_kw):
+            return [np.full(4, -1.0) for _ in ts]
+
+        def get_tree_likelihoods_batch(self, ts, _sf, **_kw):
+            return [-4.0 for _ in ts]
+
+    raxml = _StubRAxML()
+    rec = Reconciler(raxml, temp_dir=str(tmp_path))
+    builder = ARGBuilder(rec, raxml, max_sample_size=4, temp_dir=str(tmp_path))
+
+    stub_calls = []
+
+    def _two_arg_trans_stub(tree_trellis, rec_rate):
+        stub_calls.append(rec_rate)
+        out = [None]
+        for loc in range(1, len(tree_trellis)):
+            out.append(np.full((len(tree_trellis[loc - 1]), len(tree_trellis[loc])), 0.5))
+        return out
+
+    # Patch directly on the INSTANCE (not the class).
+    builder._get_recomb_trans_probs = _two_arg_trans_stub
+
+    path = builder.reconstruct_ARG([str(f0), str(f1)], [str(s0), str(s1)], t_a, 0.1, boundary_mode=True)
+    assert len(path) == 2
+    assert len(stub_calls) == 1
+
+    class _FakeModel:
+        rec_rate = 0.1
+        genome_length = 8
+        rate_model_name = "boundary_hotspot"
+        rate_units = "per_boundary_per_substitution_site"
+        rate_display_units = "per boundary per sub/site"
+        bounds = (0.0, 1.0)
+        last_opt_result = None
+
+        def opt_MLE(self, _ts):
+            self.last_rate_estimate_status = "interior"
+            return 0.2
+
+    fake_ts = SimpleNamespace(
+        tables=SimpleNamespace(nodes=SimpleNamespace(flags=np.array([], dtype=np.int64)))
+    )
+    ts, est_rate, _n_ev = builder.run_EM(
+        [str(f0), str(f1)],
+        [str(s0), str(s1)],
+        t_a,
+        _FakeModel(),
+        iters=1,
+        ts_converter=lambda _tp, _iv: fake_ts,
+    )
+    assert ts is fake_ts
+    assert est_rate == pytest.approx(0.2)
+    assert len(stub_calls) == 2
 
 
 def test_boundary_mode_selection_and_em_are_bit_for_bit_segment_order_invariant(tmp_path):

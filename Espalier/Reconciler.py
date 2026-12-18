@@ -117,21 +117,9 @@ def _tree_state_digest(tree):
     return root_h.digest()
 
 
-def _has_polytomy(tree):
-    """Return True if any internal node in ``tree`` has more than 2 children."""
-    if tree is None or tree.seed_node is None:
-        return False
-    return any(len(nd.child_nodes()) > 2 for nd in tree.postorder_internal_node_iter())
-
-
 def _resolve_polytomies_clone(tree):
     """Return a deterministically binarized clone when ``tree`` has polytomies, else ``tree``."""
-    if not _has_polytomy(tree):
-        return tree
-    cloned = TreeOps.clone_tree(tree)
-    canonicalize_tree(cloned)
-    cloned.resolve_polytomies(limit=2, update_bipartitions=False)
-    return cloned
+    return TreeOps.resolve_polytomies_deterministically(tree, clone=True)
 
 
 class Reconciler(object):
@@ -440,7 +428,7 @@ class Reconciler(object):
         # Resolve any polytomies on working clones so regrafting and RAxML stay strictly binary.
         ref = _resolve_polytomies_clone(ref)
         alt = _resolve_polytomies_clone(alt)
-        if any(_has_polytomy(st) for st in maf):
+        if any(TreeOps.has_polytomy(st) for st in maf):
             maf = dendropy.TreeList(
                 [_resolve_polytomies_clone(st) for st in maf],
                 taxon_namespace=getattr(maf, "taxon_namespace", ref.taxon_namespace),
@@ -1324,7 +1312,6 @@ def reconcile_linked_heights(
                 for label, age in raw_medians.items()
             }
 
-    bipartition_maps = []
     for tree in tree_path:
         calc_consistent_node_ages(
             tree,
@@ -1332,8 +1319,6 @@ def reconcile_linked_heights(
             tip_ages=harmonized_tip_ages,
             embed=True,
         )
-        tree.encode_bipartitions(suppress_unifurcations=False)
-        bipartition_maps.append(tree.split_bitmask_edge_map)
 
     if link_all_segments:
         # Group equivalent internal clades across ALL segments regardless of segment
@@ -1357,6 +1342,11 @@ def reconcile_linked_heights(
         ]
         chains.sort(key=lambda item: (item[0], item[1]))
     else:
+        bipartition_maps = []
+        for tree in tree_path:
+            tree.encode_bipartitions(suppress_unifurcations=False)
+            bipartition_maps.append(tree.split_bitmask_edge_map)
+
         # Identify all contiguous chains of equivalent internal clades across adjacent trees.
         visited = set()
         chains = []

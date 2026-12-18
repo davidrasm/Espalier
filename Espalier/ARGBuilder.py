@@ -212,18 +212,17 @@ class ARGBuilder(object):
             )
         else:
             like_array = self._get_like_array(seq_files, tree_trellis)
-        rSPR_array = _get_rSPR_array(tree_trellis)
+
+        use_symmetric_selector = (
+            boundary_mode
+            and _is_unpatched_method(
+                self, "_get_recomb_trans_probs", _ORIG_GET_RECOMB_TRANS_PROBS
+            )
+            and viterbi is _ORIG_VITERBI
+            and _get_rSPR_array is _ORIG_GET_RSPR_ARRAY
+        )
+        rSPR_array = None if use_symmetric_selector else _get_rSPR_array(tree_trellis)
         topo_rspr_cache = {}
-        if MAF.get_spr_dist is _ORIG_GET_SPR_DIST and _get_rSPR_array is _ORIG_GET_RSPR_ARRAY:
-            for loc in range(1, n_segments):
-                prev_keys = [_rooted_topology_key(tr) for tr in tree_trellis[loc - 1]]
-                curr_keys = [_rooted_topology_key(tr) for tr in tree_trellis[loc]]
-                mat = rSPR_array[loc]
-                for idx_i, ki in enumerate(prev_keys):
-                    for idx_j, kj in enumerate(curr_keys):
-                        if ki != kj:
-                            pkey = (ki, kj) if ki <= kj else (kj, ki)
-                            topo_rspr_cache[pkey] = float(mat[idx_i][idx_j])
         self._boundary_topo_rspr_cache = topo_rspr_cache
 
         if cache_key is not None:
@@ -278,8 +277,27 @@ class ARGBuilder(object):
             [len(tr) for tr in tree_trellis[s]]
             for s in range(n_segments)
         ]
+        def _clean_logl(val):
+            fval = float(val)
+            return fval if math.isfinite(fval) else -math.inf
+
+        def _is_better(sc, tie, best_sc, best_tie):
+            if best_sc is None:
+                return True
+            sc_fin = math.isfinite(sc)
+            best_fin = math.isfinite(best_sc)
+            if sc_fin != best_fin:
+                return sc_fin
+            if not sc_fin:
+                return tie > best_tie
+            if sc > best_sc + 1e-12:
+                return True
+            if abs(sc - best_sc) <= 1e-12:
+                return tie > best_tie
+            return False
+
         likes = [
-            [float(val) for val in like_array[s]]
+            [_clean_logl(val) for val in like_array[s]]
             for s in range(n_segments)
         ]
 
@@ -365,11 +383,7 @@ class ARGBuilder(object):
                         topo_keys[s1][c1],
                         state_digests[s1][c1],
                     )
-                    if (
-                        best_score is None
-                        or sc > best_score + 1e-12
-                        or (abs(sc - best_score) <= 1e-12 and tk > best_tie)
-                    ):
+                    if _is_better(sc, tk, best_score, best_tie):
                         best_score = sc
                         best_tie = tk
                         best_pair = (c0, c1)
@@ -426,11 +440,7 @@ class ARGBuilder(object):
             cand_assign = [best_by_topo[s][tk] for s in range(n_segments)]
             obj = _objective(cand_assign)
             ctie = _tie_key(cand_assign)
-            if (
-                best_full_obj is None
-                or obj > best_full_obj + 1e-12
-                or (abs(obj - best_full_obj) <= 1e-12 and ctie > best_full_tie)
-            ):
+            if _is_better(obj, ctie, best_full_obj, best_full_tie):
                 best_full_obj = obj
                 best_full_tie = ctie
                 best_full_start = cand_assign
@@ -457,11 +467,7 @@ class ARGBuilder(object):
             ]
             obj = _objective(cand_assign)
             ctie = _tie_key(cand_assign)
-            if (
-                best_partial_obj is None
-                or obj > best_partial_obj + 1e-12
-                or (abs(obj - best_partial_obj) <= 1e-12 and ctie > best_partial_tie)
-            ):
+            if _is_better(obj, ctie, best_partial_obj, best_partial_tie):
                 best_partial_obj = obj
                 best_partial_tie = ctie
                 best_partial_start = cand_assign
@@ -502,18 +508,11 @@ class ARGBuilder(object):
                         ctie = (likes[s][c], topo_keys[s][c], state_digests[s][c])
                         if c == cur_c:
                             cur_sc = sc
-                        if (
-                            best_sc is None
-                            or sc > best_sc + 1e-12
-                            or (abs(sc - best_sc) <= 1e-12 and ctie > best_ctie)
-                        ):
+                        if _is_better(sc, ctie, best_sc, best_ctie):
                             best_sc = sc
                             best_ctie = ctie
                             best_c = c
-                    if best_c != cur_c and (
-                        best_sc > cur_sc + 1e-12
-                        or (abs(best_sc - cur_sc) <= 1e-12 and best_ctie > cur_tie)
-                    ):
+                    if best_c != cur_c and _is_better(best_sc, best_ctie, cur_sc, cur_tie):
                         cur[s] = best_c
                         changed = True
                 if not changed:
@@ -521,11 +520,7 @@ class ARGBuilder(object):
 
             obj = _objective(cur)
             tk = _tie_key(cur)
-            if (
-                best_global_obj is None
-                or obj > best_global_obj + 1e-12
-                or (abs(obj - best_global_obj) <= 1e-12 and tk > best_global_tie)
-            ):
+            if _is_better(obj, tk, best_global_obj, best_global_tie):
                 best_global_obj = obj
                 best_global_tie = tk
                 best_global_assign = cur
@@ -534,6 +529,56 @@ class ARGBuilder(object):
             [tree_trellis[s][best_global_assign[s]] for s in range(n_segments)],
             best_global_assign,
         )
+
+    def _select_tree_path(
+        self,
+        tree_trellis,
+        like_array,
+        rec_rate,
+        rSPR_array=None,
+        boundary_mode=False,
+    ):
+        """Select optimal local tree path, honoring class- and instance-level monkeypatches."""
+        trans_unpatched = _is_unpatched_method(
+            self, "_get_recomb_trans_probs", _ORIG_GET_RECOMB_TRANS_PROBS
+        )
+        viterbi_unpatched = viterbi is _ORIG_VITERBI
+        if (
+            boundary_mode
+            and trans_unpatched
+            and viterbi_unpatched
+            and _get_rSPR_array is _ORIG_GET_RSPR_ARRAY
+        ):
+            return self._select_boundary_tree_path(
+                tree_trellis,
+                like_array,
+                rec_rate,
+                topo_rspr_cache=self._boundary_topo_rspr_cache,
+            )
+        if trans_unpatched and viterbi_unpatched:
+            trans_probs = self._get_recomb_trans_probs(
+                tree_trellis,
+                rec_rate,
+                rSPR_array=rSPR_array,
+                boundary_mode=boundary_mode,
+                return_log=True,
+            )
+            return viterbi(tree_trellis, trans_probs, like_array, log_trans=True)
+        if trans_unpatched:
+            trans_probs = self._get_recomb_trans_probs(
+                tree_trellis,
+                rec_rate,
+                rSPR_array=rSPR_array,
+                boundary_mode=boundary_mode,
+            )
+            return viterbi(tree_trellis, trans_probs, like_array)
+        try:
+            trans_probs = self._get_recomb_trans_probs(
+                tree_trellis, rec_rate, rSPR_array=rSPR_array
+            )
+        except TypeError:
+            trans_probs = self._get_recomb_trans_probs(tree_trellis, rec_rate)
+        return viterbi(tree_trellis, trans_probs, like_array)
 
     def reconstruct_ARG(self, local_tree_files, seq_files, ref, rec_rate, **kwargs):
         """
@@ -577,46 +622,13 @@ class ARGBuilder(object):
 
         # Select optimal tree path: order-invariant all-pairs selector for reassortment
         # (boundary_mode=True), exact 1D chain Viterbi for recombination (boundary_mode=False).
-        use_symmetric_selector = (
-            boundary_mode
-            and _is_unpatched_method(
-                self, "_get_recomb_trans_probs", _ORIG_GET_RECOMB_TRANS_PROBS
-            )
-            and viterbi is _ORIG_VITERBI
-            and _get_rSPR_array is _ORIG_GET_RSPR_ARRAY
+        tree_path, opt = self._select_tree_path(
+            tree_trellis,
+            like_array,
+            rec_rate,
+            rSPR_array=rSPR_array,
+            boundary_mode=boundary_mode,
         )
-        if use_symmetric_selector:
-            tree_path, opt = self._select_boundary_tree_path(
-                tree_trellis,
-                like_array,
-                rec_rate,
-                topo_rspr_cache=self._boundary_topo_rspr_cache,
-            )
-        else:
-            use_log_trans = (
-                type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS
-                and viterbi is _ORIG_VITERBI
-            )
-            if use_log_trans:
-                trans_probs = self._get_recomb_trans_probs(
-                    tree_trellis,
-                    rec_rate,
-                    rSPR_array=rSPR_array,
-                    boundary_mode=boundary_mode,
-                    return_log=True,
-                )
-                tree_path, opt = viterbi(tree_trellis, trans_probs, like_array, log_trans=True)
-            elif type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS:
-                trans_probs = self._get_recomb_trans_probs(
-                    tree_trellis,
-                    rec_rate,
-                    rSPR_array=rSPR_array,
-                    boundary_mode=boundary_mode,
-                )
-                tree_path, opt = viterbi(tree_trellis, trans_probs, like_array)
-            else:
-                trans_probs = self._get_recomb_trans_probs(tree_trellis, rec_rate)
-                tree_path, opt = viterbi(tree_trellis, trans_probs, like_array)
 
         # Clone selected path to keep trellis pristine
         tree_path = [TreeOps.clone_tree(tr) for tr in tree_path]
@@ -698,6 +710,7 @@ class ARGBuilder(object):
         n_segments = len(self.segments)
 
         rec_rate_samples = []
+        em_event_count_cache = {}
         for i in range(iters):
 
             logging.info("-" * 20)
@@ -718,50 +731,13 @@ class ARGBuilder(object):
 
                 try:
                     logging.info("Expectation step: Sampling new tree path")
-                    use_symmetric_selector = (
-                        boundary_mode
-                        and _is_unpatched_method(
-                            self, "_get_recomb_trans_probs", _ORIG_GET_RECOMB_TRANS_PROBS
-                        )
-                        and viterbi is _ORIG_VITERBI
-                        and _get_rSPR_array is _ORIG_GET_RSPR_ARRAY
+                    selected_path, opt = self._select_tree_path(
+                        tree_trellis,
+                        like_array,
+                        trans_rate,
+                        rSPR_array=rSPR_array,
+                        boundary_mode=boundary_mode,
                     )
-                    if use_symmetric_selector:
-                        selected_path, opt = self._select_boundary_tree_path(
-                            tree_trellis,
-                            like_array,
-                            trans_rate,
-                            topo_rspr_cache=self._boundary_topo_rspr_cache,
-                        )
-                    else:
-                        use_log_trans = (
-                            type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS
-                            and viterbi is _ORIG_VITERBI
-                        )
-                        if use_log_trans:
-                            trans_probs = self._get_recomb_trans_probs(
-                                tree_trellis,
-                                trans_rate,
-                                rSPR_array=rSPR_array,
-                                boundary_mode=boundary_mode,
-                                return_log=True,
-                            )
-                            selected_path, opt = viterbi(
-                                tree_trellis, trans_probs, like_array, log_trans=True
-                            )
-                        elif type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS:
-                            trans_probs = self._get_recomb_trans_probs(
-                                tree_trellis,
-                                trans_rate,
-                                rSPR_array=rSPR_array,
-                                boundary_mode=boundary_mode,
-                            )
-                            selected_path, opt = viterbi(tree_trellis, trans_probs, like_array)
-                        else:
-                            trans_probs = self._get_recomb_trans_probs(
-                                tree_trellis, trans_rate, rSPR_array=rSPR_array
-                            )
-                            selected_path, opt = viterbi(tree_trellis, trans_probs, like_array)
 
                     # Always clone selected trees so EM mutations never corrupt tree_trellis.
                     tree_path = [TreeOps.clone_tree(tr) for tr in selected_path]
@@ -834,9 +810,9 @@ class ARGBuilder(object):
                         boundary_mode
                         and self.last_clean_tree_path
                         and hasattr(coal_model, "compute_genome_exposure_from_trees")
-                        and hasattr(coal_model, "estimate_genome_rate_from_event_count")
                     ):
                         from Espalier.ReassortmentEvents import cluster_reassortment_events
+                        from Espalier.SCARLikelihood import BoundarySCAR
 
                         clean_path = self.last_clean_tree_path
                         n_segs = len(clean_path)
@@ -850,34 +826,22 @@ class ARGBuilder(object):
                             )
                         )
                         if np.isfinite(genome_exp) and genome_exp > 0.0 and obs_factor > 0.0:
-                            cluster_summary = cluster_reassortment_events(clean_path)
-                            event_count = int(cluster_summary.get("segment_set_event_count", 0))
+                            topo_sig = tuple(_rooted_topology_key(tr) for tr in clean_path)
+                            event_count = em_event_count_cache.get(topo_sig)
+                            if event_count is None:
+                                cluster_summary = cluster_reassortment_events(clean_path)
+                                event_count = int(cluster_summary.get("segment_set_event_count", 0))
+                                em_event_count_cache[topo_sig] = event_count
                             mean_len = genome_exp / obs_factor
                             per_bnd_exp = mean_len * float(n_bnd)
                             lower, upper = float(coal_model.bounds[0]), float(coal_model.bounds[1])
-                            genome_rate, _ = coal_model.estimate_genome_rate_from_event_count(
-                                event_count,
-                                genome_exp,
-                                bounds=(lower * float(n_bnd), upper * float(n_bnd)),
-                                n_segments=n_segs,
+                            rec_rate = float(
+                                np.clip(float(event_count) / per_bnd_exp, lower, upper)
                             )
-                            if genome_rate is not None:
-                                rec_rate = float(
-                                    np.clip(float(event_count) / per_bnd_exp, lower, upper)
-                                )
-                                rate_estimate_source = "segment_set_moment"
-                                lower_tol = max(1e-12, abs(lower) * 1e-12)
-                                upper_tol = (
-                                    max(1e-12, abs(upper) * 1e-12)
-                                    if np.isfinite(upper)
-                                    else 0.0
-                                )
-                                if np.isfinite(lower) and rec_rate <= lower + lower_tol:
-                                    rate_estimate_status = "hit_lower_bound"
-                                elif np.isfinite(upper) and rec_rate >= upper - upper_tol:
-                                    rate_estimate_status = "hit_upper_bound"
-                                else:
-                                    rate_estimate_status = "interior"
+                            rate_estimate_source = "segment_set_moment"
+                            rate_estimate_status = BoundarySCAR.classify_rate_against_bounds(
+                                rec_rate, (lower, upper)
+                            )
 
                     rec_rate_samples.append(rec_rate)
                     logging.info("Recombination rate estimate: %s", f'{rec_rate:.6f}')
@@ -1060,6 +1024,47 @@ class ARGBuilder(object):
                 temp_concat_file = os.path.join(run_temp_dir, 'temp_concat_seqs.fasta')
                 Utils.concate_aligns(seq_files, temp_concat_file)
 
+            def _reconcile_segment(loc):
+                logging.info("Segment = " + str(loc))
+                seg = self.segments[loc]
+                with open(local_tree_files[loc], 'r') as fh:
+                    local_tree = dendropy.Tree.get(
+                        file=fh,
+                        schema="newick",
+                        rooting="default-rooted",
+                        taxon_namespace=taxa,
+                        preserve_underscores=True,
+                    )
+                local_tree = _resolve_polytomies_clone(local_tree)
+                maf = MAF.get_maf_4cut(ref, local_tree)
+                ml_alt_steps = max(0, len(maf) - 1)
+                if use_independent:
+                    rec_seq_file, rec_start, rec_end = seq_files[loc], 0, seg.length
+                    site_weights = None
+                else:
+                    rec_seq_file, rec_start, rec_end = temp_concat_file, seg.start, seg.end
+                    left_dists = np.abs(np.arange(0, seg.start) - seg.start)
+                    right_dists = np.abs(np.arange(seg.end, total_length) - seg.end)
+                    if prior_gamma == 0.0:
+                        site_weights = None
+                    else:
+                        site_weights = np.ones(total_length, dtype=float)
+                        if seg.start > 0:
+                            site_weights[:seg.start] = np.exp(-prior_gamma * left_dists)
+                        if seg.end < total_length:
+                            site_weights[seg.end:] = np.exp(-prior_gamma * right_dists)
+                rec_trees = list(
+                    self.reconciler(
+                        ref,
+                        local_tree,
+                        TreeOps.clone_tree_list(maf),
+                        rec_seq_file,
+                        rec_start,
+                        rec_end,
+                    )
+                )
+                return local_tree, ml_alt_steps, rec_seq_file, site_weights, rec_trees
+
             if not boundary_mode:
                 tree_trellis = []
                 previous_trees = dendropy.TreeList()
@@ -1068,49 +1073,14 @@ class ARGBuilder(object):
                 ml_ref_trees = []
 
                 for loc in range(n_segments):
-                    logging.info("Segment = " + str(loc))
-                    seg = self.segments[loc]
-
-                    alt_file = local_tree_files[loc]
-                    with open(alt_file, 'r') as fh:
-                        local_tree = dendropy.Tree.get(
-                            file=fh,
-                            schema="newick",
-                            rooting="default-rooted",
-                            taxon_namespace=taxa,
-                            preserve_underscores=True,
-                        )
-                    local_tree = _resolve_polytomies_clone(local_tree)
+                    (
+                        local_tree,
+                        ml_alt_steps,
+                        rec_seq_file,
+                        site_weights,
+                        sampled_rec_trees,
+                    ) = _reconcile_segment(loc)
                     ml_ref_trees.append(TreeOps.clone_tree(local_tree))
-
-                    maf = MAF.get_maf_4cut(ref, local_tree)
-                    ml_alt_steps = max(0, len(maf) - 1)
-                    if use_independent:
-                        rec_seq_file, rec_start, rec_end = seq_files[loc], 0, seg.length
-                        site_weights = None
-                    else:
-                        rec_seq_file, rec_start, rec_end = temp_concat_file, seg.start, seg.end
-                        left_dists = np.abs(np.arange(0, seg.start) - seg.start)
-                        right_dists = np.abs(np.arange(seg.end, total_length) - seg.end)
-                        if prior_gamma == 0.0:
-                            site_weights = None
-                        else:
-                            site_weights = np.ones(total_length, dtype=float)
-                            if seg.start > 0:
-                                site_weights[:seg.start] = np.exp(-prior_gamma * left_dists)
-                            if seg.end < total_length:
-                                site_weights[seg.end:] = np.exp(-prior_gamma * right_dists)
-
-                    sampled_rec_trees = list(
-                        self.reconciler(
-                            ref,
-                            local_tree,
-                            TreeOps.clone_tree_list(maf),
-                            rec_seq_file,
-                            rec_start,
-                            rec_end,
-                        )
-                    )
 
                     # Score all trees carried from the previous segment in one batched RAxML call
                     new_sample_count = len(sampled_rec_trees)
@@ -1194,52 +1164,16 @@ class ARGBuilder(object):
             per_seg_score_files = []
 
             for loc in range(n_segments):
-                logging.info("Segment = " + str(loc))
-                seg = self.segments[loc]
-
-                alt_file = local_tree_files[loc]
-                with open(alt_file, 'r') as fh:
-                    local_tree = dendropy.Tree.get(
-                        file=fh,
-                        schema="newick",
-                        rooting="default-rooted",
-                        taxon_namespace=taxa,
-                        preserve_underscores=True,
-                    )
-                local_tree = _resolve_polytomies_clone(local_tree)
+                (
+                    local_tree,
+                    ml_alt_steps,
+                    rec_seq_file,
+                    site_weights,
+                    rec_trees,
+                ) = _reconcile_segment(loc)
                 local_trees.append(local_tree)
                 ml_ref_trees.append(TreeOps.clone_tree(local_tree))
-
-                maf = MAF.get_maf_4cut(ref, local_tree)
-                ml_alt_steps = max(0, len(maf) - 1)
                 ml_alt_steps_list.append(ml_alt_steps)
-
-                if use_independent:
-                    rec_seq_file, rec_start, rec_end = seq_files[loc], 0, seg.length
-                    site_weights = None
-                else:
-                    rec_seq_file, rec_start, rec_end = temp_concat_file, seg.start, seg.end
-                    left_dists = np.abs(np.arange(0, seg.start) - seg.start)
-                    right_dists = np.abs(np.arange(seg.end, total_length) - seg.end)
-                    if prior_gamma == 0.0:
-                        site_weights = None
-                    else:
-                        site_weights = np.ones(total_length, dtype=float)
-                        if seg.start > 0:
-                            site_weights[:seg.start] = np.exp(-prior_gamma * left_dists)
-                        if seg.end < total_length:
-                            site_weights[seg.end:] = np.exp(-prior_gamma * right_dists)
-
-                rec_trees = list(
-                    self.reconciler(
-                        ref,
-                        local_tree,
-                        TreeOps.clone_tree_list(maf),
-                        rec_seq_file,
-                        rec_start,
-                        rec_end,
-                    )
-                )
                 per_seg_rec_trees.append(rec_trees)
                 per_seg_site_weights.append(site_weights)
                 per_seg_score_files.append(rec_seq_file)
@@ -1289,7 +1223,7 @@ class ARGBuilder(object):
                         eff_k = raw_k
                     else:
                         eff_k = max(1, int(MAF.get_spr_dist(ref, nd.tree)))
-                    rep_key = (seg_rank, -float(nd.like), _tree_state_digest(nd.tree))
+                    rep_key = (0, seg_rank, -float(nd.like), _tree_state_digest(nd.tree))
                     entry = pool_entries.get(topo_key)
                     if entry is None:
                         pool_entries[topo_key] = {
@@ -1321,7 +1255,7 @@ class ARGBuilder(object):
                         )
                         # Prefer any scored reconciled representative over an unscored ML tree
                         # on the same topology while staying 100% segment-order invariant.
-                        rep_key = (0, math.inf, _tree_state_digest(ml_tr))
+                        rep_key = (1, 0, math.inf, _tree_state_digest(ml_tr))
                         entry = pool_entries.get(ml_key)
                         if entry is None:
                             pool_entries[ml_key] = {
@@ -1606,29 +1540,35 @@ class ARGBuilder(object):
                     log_one_minus_p = math.log1p(-p_spr)
 
                 for j, tree_j in enumerate(trees):
-                    if boundary_mode:
-                        # Symmetric average tree length normalized by branch count (2n - 3)
-                        # so p_spr reflects a specific per-edge move probability rather than
-                        # saturating at 0.5 (-0.693 nats/SPR) on multi-decade dated trees.
-                        tree_length = max(
-                            0.5 * (float(tree_i.length()) + float(tree_j.length())), 1e-12
-                        )
-                        n_edges = float(max(1, len(tree_i) + len(tree_j) - 3))
-                        lambda_rec = max(
-                            float(rec_rate) * opportunity_scale * tree_length / n_edges, 1e-12
-                        )
-                        p_spr = min(
-                            max(lambda_rec / (1.0 + 2.0 * lambda_rec), 1e-300), 1.0 - 1e-15
-                        )
-                        log_p_spr = math.log(p_spr)
-                        log_one_minus_p = math.log1p(-p_spr)
-
                     if rSPR_array is not None:
                         rSPR = rSPR_array[loc][i][j]
                     else:
                         rSPR = MAF.get_spr_dist(tree_i, tree_j)
 
-                    if poisson_density:
+                    if boundary_mode:
+                        # Symmetric average tree length normalized by branch count (2n - 3)
+                        # so p_spr reflects a specific per-edge move probability rather than
+                        # saturating at 0.5 (-0.693 nats/SPR) on multi-decade dated trees.
+                        geom_log_prob = _boundary_pair_log_trans_from_stats(
+                            tree_i.length(),
+                            tree_j.length(),
+                            len(tree_i),
+                            len(tree_j),
+                            rSPR,
+                            rec_rate,
+                        )
+                        if poisson_density:
+                            tree_length = max(
+                                0.5 * (float(tree_i.length()) + float(tree_j.length())), 1e-12
+                            )
+                            n_edges = float(max(1, len(tree_i) + len(tree_j) - 3))
+                            lambda_rec = max(float(rec_rate) * tree_length / n_edges, 1e-12)
+                            log_prob = float(poisson.logpmf(rSPR, lambda_rec))
+                            if not math.isfinite(log_prob):
+                                log_prob = geom_log_prob
+                        else:
+                            log_prob = geom_log_prob
+                    elif poisson_density:
                         log_prob = float(poisson.logpmf(rSPR, lambda_rec))
                         if not math.isfinite(log_prob):
                             log_prob = log_one_minus_p + float(rSPR) * log_p_spr
@@ -1707,7 +1647,7 @@ def _symmetric_spr_dist(tree_i, tree_j, ki=None, kj=None, topo_cache=None):
 def _get_rSPR_array(tree_trellis):
     """
         Compute rooted subtree-prune-regraft distance between all pairs of adjacent local trees in tree_trellis.
-        Uses symmetric min(d(i, j), d(j, i)) cached by unordered topology pair when using the default MAF.get_spr_dist.
+        Deduplicates identical rooted topology pairs when using the default MAF.get_spr_dist.
     """
 
     rSPR_array = [None]
@@ -1725,9 +1665,15 @@ def _get_rSPR_array(tree_trellis):
                 ki = prev_keys[i]
                 for j, tree_j in enumerate(trees):
                     kj = curr_keys[j]
-                    rSPRs[i][j] = _symmetric_spr_dist(
-                        tree_i, tree_j, ki=ki, kj=kj, topo_cache=topo_cache
-                    )
+                    if ki == kj:
+                        rSPRs[i][j] = 0.0
+                        continue
+                    pair_key = (ki, kj)
+                    cached = topo_cache.get(pair_key)
+                    if cached is None:
+                        cached = float(MAF.get_spr_dist(tree_i, tree_j))
+                        topo_cache[pair_key] = cached
+                    rSPRs[i][j] = cached
         else:
             for i, tree_i in enumerate(prev_trees):
                 for j, tree_j in enumerate(trees):
@@ -1765,11 +1711,8 @@ def _jitter_coal_times(
         dt = 1e-9
 
     path_length = len(tree_path)
-    bipartition_maps = []
     for tree in tree_path:
         calc_consistent_node_ages(tree, tree_units=mode, embed=True)
-        tree.encode_bipartitions(suppress_unifurcations=False)
-        bipartition_maps.append(tree.split_bitmask_edge_map)
 
     if link_all_segments:
         clade_groups = {}
@@ -1792,6 +1735,11 @@ def _jitter_coal_times(
         ]
         chains.sort(key=lambda item: (item[0], item[1], item[2]))
     else:
+        bipartition_maps = []
+        for tree in tree_path:
+            tree.encode_bipartitions(suppress_unifurcations=False)
+            bipartition_maps.append(tree.split_bitmask_edge_map)
+
         # Group contiguous linked internal clades that currently share the same age so
         # jittering resolves within-tree ties without splitting linked clades apart.
         visited = set()

@@ -345,14 +345,7 @@ def _classify_rate_against_bounds(rate, bounds, scar_model=None):
         last_diag = getattr(scar_model, "last_likelihood_diagnostics", None)
         if last_diag is None or last_diag.get("rate_identifiable") is not False:
             return scar_model._classify_rate_estimate(rate)
-    lower, upper = float(bounds[0]), float(bounds[1])
-    lower_tol = max(1e-12, abs(lower) * 1e-12)
-    upper_tol = max(1e-12, abs(upper) * 1e-12) if np.isfinite(upper) else 0.0
-    if np.isfinite(lower) and rate <= lower + lower_tol:
-        return "hit_lower_bound"
-    if np.isfinite(upper) and rate >= upper - upper_tol:
-        return "hit_upper_bound"
-    return "interior"
+    return BoundarySCAR.classify_rate_against_bounds(rate, bounds)
 
 
 def apply_order_invariant_rate_estimate(
@@ -438,8 +431,9 @@ def apply_order_invariant_rate_estimate(
         exposure_source = "reported_arg"
 
     lower, upper = float(scar_model.bounds[0]), float(scar_model.bounds[1])
-    genome_lower = lower * float(n_boundaries)
-    genome_upper = upper * float(n_boundaries)
+    genome_scale = float(n_boundaries) / float(obs_factor)
+    genome_lower = lower * genome_scale
+    genome_upper = upper * genome_scale
     genome_rate, genome_diag = scar_model.estimate_genome_rate_from_event_count(
         event_count,
         genome_exposure,
@@ -456,8 +450,9 @@ def apply_order_invariant_rate_estimate(
     unconstrained_per_boundary_rate = float(event_count) / float(per_boundary_exposure)
     per_boundary_rate = float(np.clip(unconstrained_per_boundary_rate, lower, upper))
 
+    logged_mle_rate = diagnostics.get("scar_mle_rate", mle_rate)
     diagnostics["exposure_source"] = exposure_source
-    diagnostics["scar_mle_rate"] = diagnostics.get("scar_mle_rate", mle_rate)
+    diagnostics["scar_mle_rate"] = logged_mle_rate
     diagnostics["scar_mle_status"] = diagnostics.get(
         "scar_mle_status", diagnostics.get("estimate_status")
     )
@@ -486,7 +481,7 @@ def apply_order_invariant_rate_estimate(
         per_boundary_rate,
         per_boundary_exposure,
         event_count,
-        "unavailable" if mle_rate is None else f"{mle_rate:.6g}",
+        "unavailable" if logged_mle_rate is None else f"{logged_mle_rate:.6g}",
         exposure_source,
     )
     return per_boundary_rate

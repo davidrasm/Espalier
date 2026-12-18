@@ -980,15 +980,7 @@ class BoundarySCAR(SCAR):
         unconstrained_rate = float(event_count) / exposure
         genome_rate = float(np.clip(unconstrained_rate, lower, upper))
         per_boundary_rate = float(genome_rate / float(n_boundaries))
-
-        lower_tol = max(1e-12, abs(lower) * 1e-12)
-        upper_tol = max(1e-12, abs(upper) * 1e-12) if np.isfinite(upper) else 0.0
-        if np.isfinite(lower) and genome_rate <= lower + lower_tol:
-            status = "hit_lower_bound"
-        elif np.isfinite(upper) and genome_rate >= upper - upper_tol:
-            status = "hit_upper_bound"
-        else:
-            status = "interior"
+        status = self.classify_rate_against_bounds(genome_rate, (lower, upper))
 
         diagnostics = {
             "event_count": int(event_count),
@@ -1003,6 +995,19 @@ class BoundarySCAR(SCAR):
             "rate_units": "per_lineage_per_time_unit",
         }
         return genome_rate, diagnostics
+
+    @staticmethod
+    def classify_rate_against_bounds(rate, bounds):
+        """Classify a rate against optimization ``(lower, upper)`` bounds."""
+        lower, upper = float(bounds[0]), float(bounds[1])
+        val = float(rate)
+        lower_tol = max(1e-12, abs(lower) * 1e-12)
+        upper_tol = max(1e-12, abs(upper) * 1e-12) if np.isfinite(upper) else 0.0
+        if np.isfinite(lower) and val <= lower + lower_tol:
+            return "hit_lower_bound"
+        if np.isfinite(upper) and val >= upper - upper_tol:
+            return "hit_upper_bound"
+        return "interior"
 
     def _recomb_event_opportunities(self, child, left_parent, right_parent, child_links, intervals_by_edge):
         """Count boundaries compatible with the observed parental material split."""

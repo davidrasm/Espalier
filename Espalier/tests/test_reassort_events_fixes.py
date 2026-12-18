@@ -15,7 +15,6 @@ from Espalier.ARGNodeTypes import (
 )
 import Espalier.ModernDendro2TSConverter as ModernConverter
 from Espalier.ReassortmentEvents import (
-    _segment_set_events_from_clusters,
     cluster_reassortment_events,
     extract_maf_event_signatures,
 )
@@ -321,33 +320,35 @@ def test_large_group_greedy_correlation_clustering_is_order_invariant():
     assert _event_fingerprint(fwd) == _event_fingerprint(rev)
 
 
-def test_segment_set_events_from_clusters_sequential_component_index_and_per_component_obs():
-    topology_groups = [
-        {"group_id": f"topology_{i}", "segment_indexes": [i - 1], "segment_names": [f"S{i}"]}
-        for i in range(1, 5)
-    ]
-    # Two disconnected bipartite components: (topology_1 -- topology_2) with 1 obs,
-    # and (topology_3 -- topology_4) with 2 obs.
-    event_clusters = [
-        {
-            "cluster_id": "maf_event_1",
-            "moved_taxa": ["X"],
-            "attachment_contexts": [["A", "X"], ["B", "X"]],
-            "observations": [
-                {"topology_group_ids": ["topology_1", "topology_2"]},
-                {"topology_group_ids": ["topology_3", "topology_4"]},
-                {"topology_group_ids": ["topology_3", "topology_4"]},
-            ],
-        }
-    ]
-    events = _segment_set_events_from_clusters(
-        event_clusters,
-        topology_groups,
-        ["S1", "S2", "S3", "S4"],
-    )
-    assert len(events) == 2
-    assert [ev["component_index"] for ev in events] == [1, 2]
-    assert [ev["pairwise_observation_count"] for ev in events] == [1, 2]
+def test_deep_ladderized_tree_peeling_does_not_hit_recursion_error():
+    """250-taxon ladderized seasonal-flu-like trees with mobile-singleton peeling must not raise RecursionError."""
+    n_taxa = 250
+    ns = dendropy.TaxonNamespace([f"T{i:03d}" for i in range(n_taxa)])
+
+    def _build_ladder(order):
+        tree = dendropy.Tree(taxon_namespace=ns, is_rooted=True)
+        curr = tree.seed_node
+        for idx in order[:-1]:
+            curr.new_child(taxon=ns[idx], edge_length=0.05)
+            nxt = curr.new_child(edge_length=0.05)
+            curr = nxt
+        curr.taxon = ns[order[-1]]
+        return tree
+
+    base_order = list(range(n_taxa))
+    # Move a mobile singleton (T000) to two distinct deep positions across segments so
+    # singleton_mst_counts[T000] >= 2 triggers the peeling pass (which clones every tree).
+    pos_a = base_order[1:120] + [0] + base_order[120:]
+    pos_b = base_order[1:220] + [0] + base_order[220:]
+
+    t0 = _build_ladder(base_order)
+    t1 = _build_ladder(pos_a)
+    t2 = _build_ladder(pos_b)
+    t3 = _build_ladder(base_order)
+
+    res = cluster_reassortment_events([t0, t1, t2, t3], segment_names=["S1", "S2", "S3", "S4"])
+    assert res["segment_set_event_count"] == 2
+    assert len(res["segment_topology_groups"]) == 3
 
 
 def test_coalre_h3n2_mcc_trees_order_invariance_and_v2_0001_recovery():
