@@ -10,12 +10,106 @@
 ##
 ############################
 
+import io
 import dendropy
 import logging
+from Espalier.TreeTime import TREE_UNITS_SUBSTITUTIONS, calc_consistent_node_ages
 
 """
     Functions for operating on tree topologies including SPR moves
 """
+
+_NODE_CLONE_ATTRS = ("age", "height", "_tip_age", "concordant", "locked")
+
+
+def clone_tree(tree):
+    """Iteratively clone a DendroPy Tree sharing its taxon_namespace.
+
+    Avoids Python recursion limits on deep ladderized trees (depth > ~200) where
+    ``tree.clone(depth=2)`` raises ``RecursionError`` in ``copy.deepcopy``, while
+    preserving topology, sibling order, taxa, node/edge labels, branch lengths,
+    rooting, and standard Espalier node/edge attributes.
+    """
+    new_tree = dendropy.Tree(taxon_namespace=tree.taxon_namespace)
+    new_tree.is_rooted = tree.is_rooted
+    new_tree.label = tree.label
+    if tree.seed_node is None:
+        return new_tree
+
+    stack = [(tree.seed_node, new_tree.seed_node)]
+    while stack:
+        src, dst = stack.pop()
+        dst.taxon = src.taxon
+        dst.label = src.label
+        src_edge = src.edge
+        dst_edge = dst.edge
+        if src_edge is not None and dst_edge is not None:
+            dst_edge.length = src_edge.length
+            dst_edge.label = src_edge.label
+            if hasattr(src_edge, "concordant"):
+                dst_edge.concordant = src_edge.concordant
+        for attr in _NODE_CLONE_ATTRS:
+            if hasattr(src, attr):
+                setattr(dst, attr, getattr(src, attr))
+        children = src.child_nodes()
+        if children:
+            pairs = [(ch, dst.new_child()) for ch in children]
+            stack.extend(reversed(pairs))
+
+    return new_tree
+
+
+def clone_tree_list(trees):
+    """Iteratively clone a DendroPy TreeList without triggering recursive deepcopy."""
+    return dendropy.TreeList(
+        [clone_tree(tr) for tr in trees],
+        taxon_namespace=getattr(trees, "taxon_namespace", None),
+    )
+
+
+def has_polytomy(tree):
+    """Return True if any internal node in ``tree`` has more than 2 children."""
+    if tree is None or tree.seed_node is None:
+        return False
+    return any(len(nd.child_nodes()) > 2 for nd in tree.postorder_internal_node_iter())
+
+
+def _sort_multifurcating_children_canonically(tree):
+    """Iteratively sort children of multifurcating (>2) nodes by descendant tip labels."""
+    tip_labels = {}
+    for node in tree.postorder_node_iter():
+        if node.is_leaf():
+            label = node.taxon.label if node.taxon is not None else (node.label or "")
+            tip_labels[node] = (str(label),)
+        else:
+            children = node.child_nodes()
+            if len(children) > 2:
+                children.sort(key=lambda ch: (len(tip_labels[ch]), tip_labels[ch]))
+                node.set_child_nodes(children)
+            tip_labels[node] = tuple(sorted(lbl for ch in children for lbl in tip_labels[ch]))
+
+
+def resolve_polytomies_deterministically(tree, min_branch_length=0.0, clone=False):
+    """Deterministically resolve multifurcations (>2 children).
+
+    Returns ``tree`` unchanged when already binary. When multifurcations exist,
+    clones first if ``clone=True``, canonically sorts children of multifurcating
+    nodes by descendant tip labels, resolves to strictly binary via DendroPy,
+    and clamps newly introduced internal edges to ``min_branch_length`` when > 0.
+    """
+    if not has_polytomy(tree):
+        return tree
+    target = clone_tree(tree) if clone else tree
+    existing_nodes = set(target.postorder_node_iter()) if min_branch_length > 0.0 else None
+    _sort_multifurcating_children_canonically(target)
+    target.resolve_polytomies(limit=2, update_bipartitions=False)
+    if min_branch_length > 0.0:
+        min_bl = float(min_branch_length)
+        for node in target.postorder_node_iter():
+            if node not in existing_nodes and node.edge is not None:
+                if node.edge.length is None or node.edge.length < min_bl:
+                    node.edge.length = min_bl
+    return target
 
 def extract_subtree(tree,node):
     
@@ -42,12 +136,12 @@ def extract_subtree(tree,node):
     return subtree
 
 
-def regraft_subtree(subtree,graft_node,graft_node_age,min_edge_length=0.0):
+def regraft_subtree(subtree,graft_node,graft_node_age,min_edge_length=0.0,tree_units=TREE_UNITS_SUBSTITUTIONS):
     
     """
         
         Regraft subtree to tree at graft_node.
-        Length of edge connecting subtree to graft_node is determined by graft_node_ag.e
+        Length of edge connecting subtree to graft_node is determined by graft_node_age.
     
         Parameters:     
            subtree (dendropy.Tree): subtree to regraft
@@ -55,13 +149,14 @@ def regraft_subtree(subtree,graft_node,graft_node_age,min_edge_length=0.0):
            graft_node_age (float): age (height) of graft node
         
         Optional keyword arguements:
-            min_edge_lenth (float): minimum allowable edge/branch length
+            min_edge_length (float): minimum allowable edge/branch length
+            tree_units (str): 'substitutions' or 'dated'
         
         Returns:     
            None
     """
     
-    subtree.calc_node_ages(ultrametricity_precision=False)
+    calc_consistent_node_ages(subtree, tree_units=tree_units)
     subtree_root = subtree.seed_node
     subtree_height = subtree_root.age
         
@@ -74,7 +169,7 @@ def regraft_subtree(subtree,graft_node,graft_node_age,min_edge_length=0.0):
         subtree_root.edge.length = min_edge_length
     graft_node.add_child(subtree_root)
 
-def add_deep_root(tree,reroot=True):
+def add_deep_root(tree,reroot=True,min_root_height=None,tree_units=TREE_UNITS_SUBSTITUTIONS):
     
     """
     
@@ -84,22 +179,31 @@ def add_deep_root(tree,reroot=True):
            tree (dendropy.Tree): input tree
            
         Returns:     
-            new_tree (dendropy.Node): deep rooted tree
+            new_tree (dendropy.Tree): deep rooted tree
     """
     
+    calc_consistent_node_ages(tree, tree_units=tree_units)
+    curr_root = tree.seed_node
+    curr_root_age = float(curr_root.age) if getattr(curr_root, "age", None) is not None else 0.0
+    stem_target = max(curr_root_age * 2.0 + 1e-3, 1.0)
+    if min_root_height is not None:
+        stem_target = max(stem_target, float(min_root_height) * 1.5 + 1e-3)
+
     new_tree = dendropy.Tree(taxon_namespace=tree.taxon_namespace)
     dummy = new_tree.seed_node.new_child() # dummy node above new root
-    dummy.edge.length = 1
-    curr_root = tree.seed_node # get_root_node(tree)
+    dummy.edge.length = stem_target
+    curr_root.edge.length = max(stem_target - curr_root_age, 1e-3)
     new_tree.seed_node.add_child(curr_root)
     
     if reroot:
-        new_root = new_tree.seed_node #get_root_node(new_tree)
+        new_root = new_tree.seed_node
         new_tree.reroot_at_node(new_root, update_bipartitions=False)    
     
-    # Add taxon label for dummy node
-    new_tree.taxon_namespace.add_taxon(dendropy.Taxon("dummy"))
-    dummy.taxon = new_tree.taxon_namespace.get_taxon("dummy")
+    # Reuse or add taxon label for dummy node without duplicating in shared namespace
+    dummy.taxon = new_tree.taxon_namespace.require_taxon(label="dummy")
+    # Anchor dummy outgroup at age 0.0 so calc_consistent_node_ages in dated mode
+    # retains cached _tip_age values on real tips rather than re-deriving them.
+    dummy._tip_age = 0.0
     
     return new_tree
 
@@ -121,11 +225,11 @@ def remove_deep_root(tree):
     return tree
 
 
-def deep_root_pair(ref,alt):
+def deep_root_pair(ref, alt):
     
     """
     
-        Deep root a pair of trees preserving taxon namespace by writing and reading in new newick trees
+        Deep root a pair of trees preserving a shared taxon namespace in memory.
     
         Parameters:     
            ref (dendropy.Tree): first input tree T1
@@ -133,20 +237,30 @@ def deep_root_pair(ref,alt):
            
         Returns:     
             ref_deep_rooted (dendropy.Tree): ref tree with deep root
-            alt_deep_rooted (dendropy.Tree): ref tree with deep root
+            alt_deep_rooted (dendropy.Tree): alt tree with deep root
     """
     
     ref_deep_rooted = add_deep_root(ref)
     alt_deep_rooted = add_deep_root(alt)
     
-    # Write out and read in newick trees to update taxa namespaces
-    temp_ref_file = 'temp_ref.tre'
-    temp_alt_file = 'temp_alt.tre'
-    ref_deep_rooted.write(path=temp_ref_file,schema='newick',suppress_annotations=True)
-    alt_deep_rooted.write(path=temp_alt_file,schema='newick',suppress_annotations=True)
+    # Serialize and parse in memory to assign a clean shared TaxonNamespace without temp files
+    ref_newick = ref_deep_rooted.as_string(schema='newick', suppress_annotations=True)
+    alt_newick = alt_deep_rooted.as_string(schema='newick', suppress_annotations=True)
     taxa = dendropy.TaxonNamespace()
-    ref_deep_rooted = dendropy.Tree.get(file=open(temp_ref_file, 'r'), schema="newick", rooting="default-rooted", taxon_namespace=taxa)
-    alt_deep_rooted = dendropy.Tree.get(file=open(temp_alt_file, 'r'), schema="newick", rooting="default-rooted", taxon_namespace=taxa)
+    ref_deep_rooted = dendropy.Tree.get(
+        file=io.StringIO(ref_newick),
+        schema="newick",
+        rooting="default-rooted",
+        taxon_namespace=taxa,
+        preserve_underscores=True,
+    )
+    alt_deep_rooted = dendropy.Tree.get(
+        file=io.StringIO(alt_newick),
+        schema="newick",
+        rooting="default-rooted",
+        taxon_namespace=taxa,
+        preserve_underscores=True,
+    )
 
     return ref_deep_rooted, alt_deep_rooted
 

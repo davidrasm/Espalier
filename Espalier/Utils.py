@@ -11,14 +11,40 @@
 ############################
 
 import dendropy
+import numpy as np
 from Bio import AlignIO
 from Bio import SeqIO
 from Bio.SeqRecord import SeqRecord
-from dendropy.calculate import treecompare
+from Espalier.TreeTime import reroot_at_midpoint_preserving_taxa
 
 """
     Helper functions for running Espalier
 """
+
+DEFAULT_SEED = 12345
+
+
+def resolve_rng(rng=None):
+
+    """
+        Return a numpy Generator for the stochastic steps of ARG reconstruction.
+
+        Tree path sampling and recombination node placement both draw random numbers,
+        and those draws feed structural decisions downstream, so relying on the global
+        numpy generator makes event counts and rate estimates differ between runs on
+        identical input. Passing None yields a generator seeded with DEFAULT_SEED, so
+        results are reproducible unless a caller supplies its own generator or seed.
+
+        Callers that draw repeatedly should resolve once and pass the generator down,
+        rather than resolving per draw, which would restart the stream each time.
+    """
+
+    if isinstance(rng, np.random.Generator):
+        return rng
+    if rng is None:
+        return np.random.default_rng(DEFAULT_SEED)
+    return np.random.default_rng(rng)
+
 
 def write_tip_dates(tree_file,date_file):
     
@@ -32,13 +58,19 @@ def write_tip_dates(tree_file,date_file):
     """
     
     taxa = dendropy.TaxonNamespace()
-    tree = dendropy.Tree.get(file=open(tree_file, 'r'), schema="newick", rooting="default-rooted", taxon_namespace=taxa)
-    tip_date_dict = {tx:0.0 for tx in taxa.labels()}
-    txt=open(date_file,"w")
-    txt.write(str(len(taxa.labels())) + '\n')
-    for k,v in tip_date_dict.items():
-        txt.write(k + '\t' + str(v) + '\n')
-    txt.close()
+    with open(tree_file, 'r') as fh:
+        tree = dendropy.Tree.get(
+            file=fh,
+            schema="newick",
+            rooting="default-rooted",
+            taxon_namespace=taxa,
+            preserve_underscores=True,
+        )
+    tip_date_dict = {tx: 0.0 for tx in taxa.labels()}
+    with open(date_file, "w") as txt:
+        txt.write(str(len(taxa.labels())) + '\n')
+        for k, v in tip_date_dict.items():
+            txt.write(k + '\t' + str(v) + '\n')
     
 def write_rate_file(rate,rate_file):
     
@@ -50,9 +82,8 @@ def write_rate_file(rate,rate_file):
             rate_file (str): File to write rate to
     """
     
-    txt=open(rate_file,"w")
-    txt.write(str(rate) + '\n')
-    txt.close()
+    with open(rate_file, "w") as txt:
+        txt.write(str(rate) + '\n')
     
 def informative_sites(seq_file):
     
@@ -151,47 +182,9 @@ def get_consensus_tree(tree_list,root=True):
     consensus = trees.maximum_product_of_split_support_tree()
     #print("\nTree {} maximizes the product of split support (log product = {}): {}".format(trees.index(mcct), mcct.log_product_of_split_support, mcct))
     if not consensus.is_rooted and root:
-        consensus.reroot_at_midpoint()
+        reroot_at_midpoint_preserving_taxa(consensus)
     
     return consensus 
-    
-def remove_seqs(file_in,file_out,drop_list):
-    
-    """
-        Remove particular sequences in drop_list from file_in and write new seqs to file_out.
-    
-        Parameters:     
-            file_in (str): Input fasta sequence file containing original seqs
-            file_out (str): Output fasta sequence file with seqs removed
-            drop_list (list): List of sequence/taxa names to remove.
-    
-    """
-    
-    records = SeqIO.parse(file_in, "fasta")
-    new_records = []
-    for rec in records:
-        if rec.name not in drop_list:
-            new_records.append(rec)
-    SeqIO.write(new_records,file_out, "fasta")
-    
-def tree_in_set(test_tree,trees):
-    
-    """
-        Test if test_tree is in list of trees
-        
-        Parameters:
-            test_tree (dendropy.Tree): Tree to test if in tree list.
-            trees (dendropy.TreeList): List of trees to query
-            
-        Returns:
-            True if test_tree in trees
-    """
-    
-    for tr in trees:
-        dist = treecompare.symmetric_difference(test_tree, tr) # # Unweighted Robinson-Foulds distance
-        if dist == 0:
-            return True
-    
     
 if  __name__ == '__main__':
     

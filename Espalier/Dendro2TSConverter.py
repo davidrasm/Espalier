@@ -10,15 +10,90 @@
 ##
 ############################
 
-import tskit
+import bisect
+from collections import deque
+import logging
+import math
+
 import numpy as np
 import pandas as pd
-import copy
-import logging
+import tskit
 
-from Espalier.ARGNodeTypes import RECOMBINANT_FLAG, SAMPLE_FLAG, is_recombinant
+from Espalier.ARGNodeTypes import (
+    RECOMBINANT_FLAG,
+    SAMPLE_FLAG,
+    is_recombinant,
+    pair_recombination_events_from_arrays,
+)
+from Espalier.TreeTime import (
+    TREE_UNITS_DATED,
+    TREE_UNITS_SUBSTITUTIONS,
+    calc_consistent_node_ages,
+    default_time_epsilon,
+    normalize_tree_units,
+)
 
 RECOMB_FLAG = RECOMBINANT_FLAG
+
+_GENERATION_UNIT_ALIASES = frozenset({
+    "generations",
+    "generation",
+    "coalescent",
+})
+_YEAR_UNIT_ALIASES = frozenset({
+    "dated",
+    "time",
+    "years",
+    "calendar",
+})
+_UNCALIBRATED_UNIT_ALIASES = frozenset({
+    "substitutions",
+    "substitution",
+    "subs",
+    "divergence",
+    "substitutions_per_site",
+    "ml",
+    "uncalibrated",
+})
+
+
+def _normalize_converter_tree_units(tree_units):
+    """Normalize converter tree_units to TreeTime's 'substitutions' or 'dated'."""
+    if tree_units is None:
+        return TREE_UNITS_SUBSTITUTIONS
+    key = str(tree_units).strip().lower()
+    if key == "uncalibrated":
+        return TREE_UNITS_SUBSTITUTIONS
+    return normalize_tree_units(tree_units)
+
+
+def resolve_tskit_time_units(tree_units):
+    """Map Espalier tree_units strings to tskit TableCollection.time_units."""
+    mode = _normalize_converter_tree_units(tree_units)
+    if tree_units is None:
+        return "uncalibrated"
+    key = str(tree_units).strip().lower()
+    if key in _GENERATION_UNIT_ALIASES:
+        return "generations"
+    if key in _YEAR_UNIT_ALIASES:
+        return "years"
+    if key in _UNCALIBRATED_UNIT_ALIASES:
+        return "uncalibrated"
+    return "years" if mode == TREE_UNITS_DATED else "uncalibrated"
+
+
+def _encode_node_metadata(raw_metadata):
+    """Encode a node metadata value as a JSON object for tskit's permissive_json schema."""
+    if isinstance(raw_metadata, dict):
+        return raw_metadata
+    if raw_metadata is None:
+        return {}
+    if isinstance(raw_metadata, (float, np.floating)) and math.isnan(float(raw_metadata)):
+        return {}
+    label = str(raw_metadata)
+    if label != "":
+        return {"name": label}
+    return {}
 
 
 def _metadata_sort_key(value):
@@ -39,92 +114,317 @@ def _sort_nodes_df(node_df):
     sorted_df.drop(columns=["_metadata_sort_key"], inplace=True)
     return sorted_df
 
-def convert(tree_path,tree_intervals,run_deep_checks=False):
-    
-    """
-        Main conversion routine for converting tree_path with recombination events into tskit TreeSequence.
-        Local trees are first converted into node and edge tables, which are sequentially merged across genome regions (segments)
-        After merging, duplicate nodes/edges are removed from these tables.
-        Two optional checks can be performed on tables to repair difficult ARGs:
-        1) A "post-order" check to ensure all nodes have one and only one parent
-        2) A "pre-order" check to ensure no node has more than two children
-        Additional "hidden" nodes may be added during checks to satisfy parent-child requirements.
-        While these two checks can help, they are not sufficient and conversion may still fail.
-        
-        Important: all unifurcations in local trees will be interpreted as recombination events
-        
-        Parameters:     
-            tree_path (list(dendropy.Tree)): tree path
-            tree_intervals (list(tuple)): list of genomic intervals for each local tree specified as a tuple (start,end)
-            run_deep_checks (bool): run slower post/pre-order repairs after initial tskit validation
-                 
-        Returns:     
-           merged_ts (tskit.TreeSequence): tree sequence representing a connected ARG
 
-    """
-    
-    # Get local tree and ts for first interval
+def _merge_tree_path_dfs(tree_path, tree_intervals, tree_units=TREE_UNITS_SUBSTITUTIONS):
+    """Convert local trees and sequentially merge their node and edge DataFrames."""
+    mode = _normalize_converter_tree_units(tree_units)
     segments = len(tree_path)
     tree = tree_path[0]
-    tip_count = tree.__len__()
-    left_pos = tree_intervals[0][0]
-    right_pos = tree_intervals[0][1]
+    left_pos, right_pos = tree_intervals[0]
     total_length = tree_intervals[-1][-1]
-    
-    # Convert tree to node and edge dataframes
-    merged_node_df, tree = tree2nodesdf(tree)
+    clade_id_map = {}
+    uid_bitmasks = {}
+
+    merged_node_df, tree = tree2nodesdf(
+        tree, tree_units=mode, clade_id_map=clade_id_map, uid_bitmasks=uid_bitmasks
+    )
     # Use Python int conversion to handle arbitrarily large bitmasks
     id_dict = dict(zip([int(x) for x in merged_node_df['unique_id']], merged_node_df.index))
-    merged_edge_df = tree2edgedf(tree,left_pos,right_pos,id_dict)
-    
-    logging.debug("Merging node and edge tables")
-    
-    # Iteratively add nodes and edges from each local tree into merged dataframes 
-    for loc in range(1,segments):
-        
-        tree = tree_path[loc]
-        left_pos = tree_intervals[loc][0] #ts.first().interval.left
-        right_pos = tree_intervals[loc][1] #ts.first().interval.right
-        
-        # Get node df for next tree and merge node tables
-        next_node_df, tree = tree2nodesdf(tree, prev_node_df=merged_node_df)
-        merged_node_df = pd.concat([merged_node_df, next_node_df], ignore_index=True)
-        merged_node_df.drop_duplicates(ignore_index=True,inplace=True)
-        merged_node_df = _sort_nodes_df(merged_node_df)
-        
-        # Create dictionary to map unique ids to new tskit node ids
-        # Use Python int conversion to handle arbitrarily large bitmasks
-        id_dict = dict(zip([int(x) for x in merged_node_df['unique_id']], merged_node_df.index))
-        
-        # Reindex edge df to update parent/child ids based on mapping in id_dict
-        # Explaination: Once we've merged the node tables we may have added new coalescent/recomb nodes
-        # So we need to get a new id_dict to map unique_ids to new node indexes
-        # BUT merged_edge_tables still has old node ids so we need to reindex parent/child ids in edge table before we merge 
-        merged_edge_df = reindex_edgedf(merged_edge_df,id_dict)
-        
-        # Get edge df for next trees and merge edge tables
-        next_edge_df = tree2edgedf(tree,left_pos,right_pos,id_dict)
-        merged_edge_df = pd.concat([merged_edge_df, next_edge_df], ignore_index=True)
-        
-        # Check if we can assemble TableCollection and TreeSequence after each merger
-        #merged_tables = df2TreeTables(merged_edge_df,merged_node_df,total_length)
-        #merged_tables.edges.squash() # squash sorts and combines "equivalent" adjacent edges
-        #merged_ts = merged_tables.tree_sequence()
-    
-    # Check to make sure all child node times are below parent times 
-    #check_time_constraints(merged_edge_df,merged_node_df)
+    merged_edge_df = tree2edgedf(tree, left_pos, right_pos, id_dict)
 
-    # Check to make sure each child has only one parent over each genomic interval
-    check_parent_child_intervals(merged_edge_df,merged_node_df)
+    logging.debug("Merging node and edge tables")
+
+    for loc in range(1, segments):
+        tree = tree_path[loc]
+        left_pos, right_pos = tree_intervals[loc]
+
+        next_node_df, tree = tree2nodesdf(
+            tree,
+            prev_node_df=merged_node_df,
+            tree_units=mode,
+            clade_id_map=clade_id_map,
+            uid_bitmasks=uid_bitmasks,
+        )
+        merged_node_df = pd.concat([merged_node_df, next_node_df], ignore_index=True)
+        merged_node_df.drop_duplicates(ignore_index=True, inplace=True)
+        merged_node_df = _sort_nodes_df(merged_node_df)
+
+        # Map unique_ids to updated tskit node indexes and reindex existing edges
+        id_dict = dict(zip([int(x) for x in merged_node_df['unique_id']], merged_node_df.index))
+        merged_edge_df = reindex_edgedf(merged_edge_df, id_dict)
+
+        next_edge_df = tree2edgedf(tree, left_pos, right_pos, id_dict)
+        merged_edge_df = pd.concat([merged_edge_df, next_edge_df], ignore_index=True)
+
+    return merged_edge_df, merged_node_df, total_length
+
+
+def _build_tables_from_dfs(edge_df, node_df, total_length, tree_units=TREE_UNITS_SUBSTITUTIONS):
+    """Populate an unsorted tskit.TableCollection with time_units and JSON node metadata."""
+    tables = tskit.TableCollection(float(total_length))
+    tables.time_units = resolve_tskit_time_units(tree_units)
+    tables.nodes.metadata_schema = tskit.MetadataSchema.permissive_json()
+
+    for left, right, parent, child in zip(
+        edge_df['left'],
+        edge_df['right'],
+        edge_df['parent'],
+        edge_df['child'],
+    ):
+        tables.edges.add_row(float(left), float(right), int(parent), int(child))
+
+    metadata_col = node_df['metadata'] if 'metadata' in node_df.columns else [None] * len(node_df)
+    for flg, t_val, pop, raw_meta in zip(
+        node_df['flags'],
+        node_df['time'],
+        node_df['population'],
+        metadata_col,
+    ):
+        tables.nodes.add_row(
+            flags=int(flg),
+            time=float(t_val),
+            population=int(pop),
+            metadata=_encode_node_metadata(raw_meta),
+        )
+
+    return tables
+
+
+def _topological_time_repair(times, parent_to_children, twin_of, eps):
+    """Exact bottom-up DAG time assignment preserving twin recombinant parent equality."""
+    n_nodes = len(times)
+    base_in_degree = [0] * n_nodes
+    child_to_parents = {}
+    for parent, children in parent_to_children.items():
+        base_in_degree[parent] = len(children)
+        for child in children:
+            child_to_parents.setdefault(child, []).append(parent)
+
+    total_fixes = 0
+    max_passes = max(1, len(twin_of) + 1)
+    acyclic = True
+
+    for _ in range(max_passes):
+        in_degree = base_in_degree.copy()
+        queue = deque(idx for idx in range(n_nodes) if in_degree[idx] == 0)
+        processed = 0
+        processed_nodes = set()
+        needs_sync_pass = False
+
+        while queue:
+            node = queue.popleft()
+            processed += 1
+            processed_nodes.add(node)
+            for parent in child_to_parents.get(node, ()):
+                in_degree[parent] -= 1
+                if in_degree[parent] == 0:
+                    max_child = float(np.max(times[parent_to_children[parent]]))
+                    if times[parent] <= max_child:
+                        new_t = max_child + eps
+                        twin = twin_of.get(parent)
+                        if twin is not None:
+                            synced = max(new_t, float(times[twin]))
+                            if twin in processed_nodes and synced > float(times[twin]):
+                                needs_sync_pass = True
+                            times[parent] = synced
+                            times[twin] = synced
+                        else:
+                            times[parent] = new_t
+                        total_fixes += 1
+                    queue.append(parent)
+
+        acyclic = processed == n_nodes
+        if not acyclic or not needs_sync_pass:
+            break
+
+    return acyclic, total_fixes
+
+
+def _are_disjoint_adjacent(intervals_a, intervals_b, tol=1e-12):
+    """Return True if two interval lists do not overlap and share at least one breakpoint."""
+    if not intervals_a or not intervals_b:
+        return False
+    adjacent = False
+    for la, ra in intervals_a:
+        for lb, rb in intervals_b:
+            if max(la, lb) < min(ra, rb):
+                return False
+            if abs(ra - lb) <= tol or abs(rb - la) <= tol:
+                adjacent = True
+    return adjacent
+
+
+def _repair_node_times(
+    times,
+    flags,
+    edge_parent,
+    edge_child,
+    epsilon=None,
+    max_iterations=200,
+    edge_left=None,
+    edge_right=None,
+):
+    """Repair time[parent] > time[child] violations while keeping twin recombinant parents equal.
+
+    Delegates Pass-1 direct and Pass-2 stacked-chain twin pairing directly to
+    ``ARGNodeTypes.pair_recombination_events_from_arrays`` when edge intervals are
+    supplied, with a Pass-3 fallback for drifted-timestamp 2-parent direct twins
+    that are disjoint and breakpoint-adjacent.
+
+    Returns ``(repaired_times, total_fixes, iterations_used)``.
+    """
+    times = np.asarray(times, dtype=float).copy()
+    flags = np.asarray(flags, dtype=np.int64)
+    eps = default_time_epsilon(times) if epsilon is None else float(epsilon)
+
+    has_intervals = edge_left is not None and edge_right is not None
+    parent_to_children = {}
+    recomb_intervals = {}
+    if has_intervals:
+        for parent, child, left, right in zip(edge_parent, edge_child, edge_left, edge_right):
+            parent = int(parent)
+            child = int(child)
+            children_list = parent_to_children.setdefault(parent, [])
+            if child not in children_list:
+                children_list.append(child)
+            if is_recombinant(int(flags[parent])):
+                recomb_intervals.setdefault((child, parent), []).append(
+                    (float(left), float(right))
+                )
+    else:
+        for parent, child in zip(edge_parent, edge_child):
+            parent = int(parent)
+            child = int(child)
+            children_list = parent_to_children.setdefault(parent, [])
+            if child not in children_list:
+                children_list.append(child)
+
+    twin_of = {}
+
+    def _link_twins(p1, p2):
+        if p1 != p2 and p1 not in twin_of and p2 not in twin_of:
+            twin_of[p1] = p2
+            twin_of[p2] = p1
+
+    if has_intervals:
+        # Pass 1 & Pass 2: reuse ARGNodeTypes pairing directly (single source of truth).
+        pair_summary = pair_recombination_events_from_arrays(
+            flags=flags,
+            times=times,
+            edges_child=edge_child,
+            edges_parent=edge_parent,
+            edges_left=edge_left,
+            edges_right=edge_right,
+        )
+        for event in pair_summary["events"]:
+            p1, p2 = event["parents"]
+            _link_twins(p1, p2)
+
+        # Pass 3: legacy drifted-timestamp fallback only for disjoint, breakpoint-adjacent
+        # 2-parent direct twins (never merges unrelated non-adjacent unpaired parents).
+        for entry in pair_summary["children_with_unpaired_recomb_parents"]:
+            unpaired_parents = entry["parents"]
+            if len(unpaired_parents) == 2:
+                child_id = entry["child"]
+                p1, p2 = unpaired_parents
+                if _are_disjoint_adjacent(
+                    recomb_intervals.get((child_id, p1), ()),
+                    recomb_intervals.get((child_id, p2), ()),
+                ):
+                    _link_twins(p1, p2)
+    else:
+        # Minimal fallback when callers omit edge intervals: pair equal-time 2-parent twins.
+        child_to_recomb_parents = {}
+        for parent, child in zip(edge_parent, edge_child):
+            parent = int(parent)
+            if is_recombinant(int(flags[parent])):
+                child_to_recomb_parents.setdefault(int(child), set()).add(parent)
+        for rec_parents in child_to_recomb_parents.values():
+            ordered = sorted(rec_parents, key=lambda p: (float(times[p]), p))
+            cluster = [ordered[0]]
+            for p in ordered[1:]:
+                if math.isclose(float(times[p]), float(times[cluster[0]]), rel_tol=1e-9, abs_tol=1e-12):
+                    cluster.append(p)
+                else:
+                    if len(cluster) == 2:
+                        _link_twins(cluster[0], cluster[1])
+                    cluster = [p]
+            if len(cluster) == 2:
+                _link_twins(cluster[0], cluster[1])
+
+    total_fixes = 0
+    iterations_used = 0
+    violations_fixed = 0
+    for iteration in range(max_iterations):
+        iterations_used = iteration + 1
+        violations_fixed = 0
+        for node_idx in np.argsort(times, kind="mergesort"):
+            node_idx = int(node_idx)
+            children = parent_to_children.get(node_idx)
+            if not children:
+                continue
+            max_child_time = float(np.max(times[children]))
+            if times[node_idx] <= max_child_time:
+                new_time = max_child_time + eps
+                twin = twin_of.get(node_idx)
+                if twin is not None:
+                    synced = max(new_time, float(times[twin]))
+                    times[node_idx] = synced
+                    times[twin] = synced
+                else:
+                    times[node_idx] = new_time
+                violations_fixed += 1
+                total_fixes += 1
+        if violations_fixed == 0:
+            break
+
+    if violations_fixed > 0 or max_iterations <= 0:
+        acyclic, topo_fixes = _topological_time_repair(times, parent_to_children, twin_of, eps)
+        total_fixes += topo_fixes
+        if not acyclic:
+            logging.warning(
+                "Directed parent-child cycle detected in ARG edge table after %s iterations",
+                max_iterations,
+            )
+
+    return times, total_fixes, iterations_used
+
+
+def convert(tree_path, tree_intervals, run_deep_checks=False, tree_units=TREE_UNITS_SUBSTITUTIONS):
+    """
+        Main conversion routine for converting tree_path with recombination events into tskit TreeSequence.
+        Local trees are first converted into node and edge tables, which are sequentially merged across genome regions (segments).
+        After merging, duplicate nodes/edges are removed from these tables.
+
+        Important: all unifurcations in local trees will be interpreted as recombination events.
+
+        Parameters:
+            tree_path (list(dendropy.Tree)): tree path
+            tree_intervals (list(tuple)): list of genomic intervals for each local tree specified as a tuple (start, end)
+            run_deep_checks (bool): deprecated legacy flag retained for signature compatibility
+            tree_units (str): branch length units ('substitutions', 'dated', 'years', 'generations', etc.)
+
+        Returns:
+           merged_ts (tskit.TreeSequence): tree sequence representing a connected ARG
+    """
+    if run_deep_checks:
+        logging.warning(
+            "run_deep_checks is deprecated and ignored; returning validated TreeSequence"
+        )
+
+    merged_edge_df, merged_node_df, total_length = _merge_tree_path_dfs(
+        tree_path, tree_intervals, tree_units=tree_units
+    )
 
     # Fix any time constraint violations BEFORE creating TreeSequence
     # (tskit requires time[parent] > time[child] for all edges)
     merged_node_df = fix_time_constraints(merged_edge_df, merged_node_df)
 
-    # Create initial TreeSequence with retry logic for time constraint issues
+    # Create TreeSequence with retry logic for time constraint issues
     for retry in range(3):
-        merged_tables = df2TreeTables(merged_edge_df, merged_node_df, total_length)
-        merged_tables.sort()  # Sort after time fixes to ensure proper edge ordering
+        merged_tables = df2TreeTables(
+            merged_edge_df, merged_node_df, total_length, tree_units=tree_units
+        )
         merged_tables.edges.squash()  # squash combines "equivalent" adjacent edges
         merged_tables.sort()  # Re-sort after squash to ensure proper ordering
         try:
@@ -134,397 +434,204 @@ def convert(tree_path,tree_intervals,run_deep_checks=False):
             if retry < 2:
                 logging.warning(f"Initial TreeSequence creation failed (attempt {retry + 1}): {e}")
                 logging.info("Attempting additional time constraint fixes...")
-                # Fix time constraints on the original dataframes with larger epsilon
-                merged_node_df = fix_time_constraints(merged_edge_df, merged_node_df, epsilon=1e-5 * (retry + 2))
-            else:
-                raise
-
-    if not run_deep_checks:
-        logging.info("Skipping optional post/pre-order checks - returning validated TreeSequence")
-        return merged_ts
-
-    # Work with TableCollection for checking instead of TreeSequence b/c TS are not mutable
-    tables = merged_ts.dump_tables() # return copy of tables we'll work with
-    edges_df, nodes_df = treeTables2df(tables)
-
-    # Run post-order traversal checking child-parent relationships
-    nodes_df, edges_df = postorder_check(edges_df,nodes_df,tip_count)
-
-    # Run pre-order traversal checking parent-child relationships
-    nodes_df, edges_df = preorder_check(edges_df,nodes_df,tip_count)
-
-    # Fix any time constraint violations that may have been introduced by post/pre-order checks
-    nodes_df = fix_time_constraints(edges_df, nodes_df)
-
-    # Convert back to tskit tables with retry logic for time constraint issues
-    max_retries = 3
-    for retry in range(max_retries):
-        edges_df_clean = edges_df.drop_duplicates()  # need to drop dups or squash will throw conflicting child/parent error
-        merged_tables = df2TreeTables(edges_df_clean, nodes_df, total_length)
-        merged_tables.sort()  # Sort after time fixes to ensure proper edge ordering
-        merged_tables.edges.squash()  # squash combines "equivalent" adjacent edges
-        merged_tables.sort()  # Re-sort after squash
-
-        try:
-            merged_ts = merged_tables.tree_sequence()
-            return merged_ts
-        except Exception as e:
-            if retry < max_retries - 1:
-                logging.warning(f"TreeSequence creation failed (attempt {retry + 1}): {e}")
-                logging.info("Attempting additional time constraint fixes...")
-                # Fix time constraints on the edges/nodes with larger epsilon
-                nodes_df = fix_time_constraints(edges_df_clean, nodes_df, epsilon=1e-5 * (retry + 2))
+                merged_node_df = fix_time_constraints(
+                    merged_edge_df, merged_node_df, epsilon=1e-5 * (retry + 2)
+                )
             else:
                 raise
 
     return merged_ts
 
 
-def postorder_check(edges_df,nodes_df,tip_count):
-
-    """
-        Run postorder ARG check making sure all nodes have one and only one parent 
-        Adds additional "hidden" nodes required to have proper TreeSequence
-    """
-    
-    logging.info("Post-order ARG traversal checking child-parent relationships")   
-     
-    # Post-order traversal: length of nodes_df can change while iterating due to adding nodes 
-    nd_idx = 0
-    while nd_idx < len(nodes_df.index):
-        
-        #print("Current node: " + str(nd_idx))
-        
-        # Get parents of current node
-        nd_parents = list(set(edges_df.loc[edges_df['child'] == nd_idx, 'parent'].tolist()))
-        
-        #print("Parents: ", nd_parents)
-        #if nd_idx == 28:
-            #print()
-        
-        # Add necessary nodes if node has more than one parent in ARG
-        if len(nd_parents) > 1:
-            
-            # Determine if parents are coalescent or recombination nodes
-            parent_types = [nodes_df.at[x,'flags'] for x in nd_parents]
-            #coal_parents = [y for x,y in enumerate(nd_parents) if parent_types[x] == 0] # not used
-            recomb_parents = [y for x,y in enumerate(nd_parents) if is_recombinant(parent_types[x])]
-            
-            # Determine order of parents by their node times and get the most recent parent
-            parent_times = [nodes_df.at[x,'time'] for x in nd_parents]
-            mrp = nd_parents[np.argmin(parent_times)] # most recent parent
-            mrp_type = nodes_df.at[mrp,'flags']
-            
-            if is_recombinant(mrp_type): # recomb event
-
-                if len(recomb_parents) > 2:
-                    logging.error('Warning: node has more than two recombination node parents')
-
-                # Check if we have at least 2 recombination parents
-                if len(recomb_parents) < 2:
-                    logging.warning(f'Node {nd_idx} has recomb parent but fewer than 2 recomb_parents ({len(recomb_parents)}). Skipping.')
-                    nd_idx += 1
-                    continue
-
-                # Find recombinant parents
-                recomb_parent_edges_1 = edges_df.loc[(edges_df['parent'] == recomb_parents[0]) & (edges_df['child'] == nd_idx)]
-                recomb_parent_edges_2 = edges_df.loc[(edges_df['parent'] == recomb_parents[1]) & (edges_df['child'] == nd_idx)]
-                if recomb_parent_edges_1.left.min() < recomb_parent_edges_2.left.min():
-                    left_recomb_parent = recomb_parents[0]
-                    left_recomb_edge = recomb_parent_edges_1
-                    right_recomb_parent = recomb_parents[1]
-                elif recomb_parent_edges_1.left.min() > recomb_parent_edges_2.left.min(): # replace with genome length param
-                    left_recomb_parent = recomb_parents[1]
-                    left_recomb_edge = recomb_parent_edges_2
-                    right_recomb_parent = recomb_parents[0]
-                rec_breakpoint = left_recomb_edge['right'].values[0]
-                
-                # Split edges missing recombination event by adding recombination node between parent and child
-                deeper_parents = copy.deepcopy(nd_parents)
-                deeper_parents.remove(left_recomb_parent)
-                deeper_parents.remove(right_recomb_parent)
-                
-                # Check if adding more recent rec node between node and deeper parents createss a conflicting parent-child edge
-                # Current code cannot handle this condition
-                conflict = check_conflicting_edges(edges_df,deeper_parents,left_recomb_parent,nd_idx)
-                if conflict:
-                    logging.error("Adding left recombinant parent conflicts with another parent-child relationship")
-                conflict = check_conflicting_edges(edges_df,deeper_parents,right_recomb_parent,nd_idx)
-                if conflict:
-                    logging.error("Adding right recombinant parent conflicts with another parent-child relationship")
-                
-                # Add left/right recomb parent to all edges between parent and current node
-                for parent_nd in deeper_parents: # should be nd_parent with recomb_parents removed
-                    edges_df = split_edge_on_rec(edges_df,parent_nd,nd_idx,left_recomb_parent,right_recomb_parent,rec_breakpoint)
-                    
-            elif mrp_type == 0: # coalescent event
-                
-                # Find parents deeper in ARG than most recent parent (mrp)
-                deeper_parents = copy.deepcopy(nd_parents)
-                deeper_parents.remove(mrp)
-                recent_parent = mrp #coal_parents[np.argmin(coal_parent_times)]
-                
-                # Check if adding more recent parent between node and deeper parent creates a conflicting parent-child edge
-                conflict = check_conflicting_edges(edges_df,deeper_parents,recent_parent,nd_idx)
-                if conflict:
-                    
-                    logging.debug("Found conflict in parent-child relations: need to add additional recombination node")
-                    
-                    # Find recomb breakpoint by extent of parent-child relationships  
-                    child_recent_parent_edges = edges_df.loc[(edges_df['parent'] == recent_parent) & (edges_df['child'] == nd_idx)]
-                    child_deeper_parent_edges = edges_df.loc[(edges_df['parent'] == deeper_parents[0]) & (edges_df['child'] == nd_idx)]
-                    if child_recent_parent_edges.left.min() < child_deeper_parent_edges.left.min():
-                        rec_breakpoint = child_recent_parent_edges.right.max() # if left of conflicting edges
-                    elif child_recent_parent_edges.left.min() > child_deeper_parent_edges.left.min(): # replace with genome length param
-                        rec_breakpoint = child_recent_parent_edges.left.min() # if right of conflicting edges
-                    else:
-                        # Not sure if this ever happens
-                        logging.debug('Could not localize recomb event based on child-recent_parent start/end')
-                    
-                    # Add two addtional hidden rec nodes to nodes_df
-                    time = nodes_df.at[nd_idx,'time'] + (nodes_df.at[recent_parent,'time'] - nodes_df.at[nd_idx,'time'])/2 # can just pick a random time between parent and child
-                    new_rec_node = {'flags': RECOMB_FLAG, 'population': -1, 'individual': -1, 'time':time, 'metadata':time} # add extra edge for old parent and split node
-                    nodes_df = pd.concat([nodes_df, pd.DataFrame([new_rec_node])], ignore_index=True)
-                    left_recomb_parent = len(nodes_df.index) - 1
-                    nodes_df = pd.concat([nodes_df, pd.DataFrame([new_rec_node])], ignore_index=True)
-                    right_recomb_parent = len(nodes_df.index) - 1
-                    deeper_parents.append(recent_parent) # need to include recent parent
-                    for parent_nd in deeper_parents:
-                        edges_df = split_edge_on_rec(edges_df,parent_nd,nd_idx,left_recomb_parent,right_recomb_parent,rec_breakpoint)
-                        
-                    # Resort nodes_df in chronological order an re-index parents/children in edges_df
-                    nodes_df, edges_df = resort_dfs(tip_count, nodes_df, edges_df)
-                
-                else:
-                    
-                    # Add more recent_parent to all edges between parent and child node
-                    for parent_nd in deeper_parents:
-                        # Split all edges with parent and child node into two edges with recent_parent between them
-                        edges_df = split_edge(edges_df,parent_nd,recent_parent,nd_idx)
-        
-            # Check if we can assemble TalbeCollection and TreeSequence after each merger
-            # edges_df.drop_duplicates(inplace=True) # need to drop dups or squash will throw conflicting child/parent error
-            # updated_tables = df2TreeTables(edges_df,nodes_df,1000)
-            # updated_tables.edges.squash() # squash sorts and combines "equivalent" adjacent edges
-            # updated_ts = updated_tables.tree_sequence()            
-            # for tree in updated_ts.trees():
-            #     print("-" * 20)
-            #     print("tree {}: interval = {}".format(tree.index, tree.interval))
-            #     print(tree.draw(format="unicode"))
-            
-        nd_idx += 1
-        
-    return nodes_df, edges_df
-
-def preorder_check(edges_df,nodes_df,tip_count):
-    
-    """
-        Run pre-order ARG check making sure all nodes have no more than two children
-        And that rec nodes have no more than one child.
-        Adds additional "hidden" nodes required to have proper TreeSequence
-        
-        TODO: Never fully implemented. Works in "most" cases where we need to add a single node so that parent has single child across all local trees.
-        But does not necessarily work in more complex cases where added node still has multiple children.
-        Also in the future we should check if splitting edge on a new child creates a conflicting parent-child relationship in the ARG.
-        If it does we likely need to add additional recombination nodes as we do for conflicting relationships in the post-order check.
-        
-    """
-    
-    logging.info("Pre-order ARG traversal checking parent-child relationships")   
-    
-    # Pre-order traversal: length of nodes_df can change while iterating due to adding nodes 
-    nd_idx = len(nodes_df.index) - 1
-    while nd_idx >= 0:
-        
-        #print("Current node: " + str(nd_idx))
-        
-        # Get children of current node
-        nd_children = list(set(edges_df.loc[edges_df['parent'] == nd_idx, 'child'].tolist()))
-        #print("Children: ", nd_children)
-        
-        # Get parent type (coalescent/recombination)
-        parent_type = nodes_df.at[nd_idx,'flags']
-        
-        if is_recombinant(parent_type): # recomb event
-            
-            # Not currently accounted for
-            if len(nd_children) > 1:
-                logging.error('Warning: recombination node has too many children')
-        
-        elif parent_type == 0:
-        
-            if len(nd_children) > 2:
-                
-                logging.debug("Coalescent node has multiple children: need to add additional recombination node")
-                
-                child_edges = edges_df.loc[edges_df['parent'] == nd_idx]
-                
-                # Get left and right limits of inteveral over which parent has multiple children
-                breakpoints = list(set(child_edges.left.values.tolist() + child_edges.right.values.tolist()))
-                breakpoints.sort()
-                interval_lefts = []
-                interval_rights = []
-                for bp_idx in range(len(breakpoints)-1):
-                    start_loc = breakpoints[bp_idx]
-                    end_loc = breakpoints[bp_idx+1]
-                    interval_children = list(set(child_edges.loc[(child_edges['left'] <= start_loc) & (child_edges['right'] >= end_loc), 'child'].tolist()))
-                    if len(interval_children) > 1:
-                        interval_lefts.append(start_loc)
-                        interval_rights.append(end_loc)
-                        if len(interval_children) > 2:
-                            # This should not happen and not sure how to fix it if it does
-                            logging.error("WARNING: Coalescent node has more than two children in the same genomic interval")
-                left_limit = min(interval_lefts)
-                right_limit = max(interval_rights)
-                
-                # Find children of node that change between intervals
-                changing_children = []
-                for child in nd_children:
-                    child_recent_parent_edges = edges_df.loc[(edges_df['parent'] == nd_idx) & (edges_df['child'] == child)]
-                    child_left_limit = child_recent_parent_edges.left.min()
-                    child_right_limit = child_recent_parent_edges.right.max()
-                    if child_left_limit > left_limit or child_right_limit < right_limit:
-                        changing_children.append(child)
-                #print("Changing children: " + str(len(changing_children)))
-                
-                child_times = [nodes_df.at[x,'time'] for x in changing_children] 
-                min_coal_time = max(child_times) #max(nodes_df.at[changing_children[0],'time'],nodes_df.at[changing_children[1],'time'])
-                time = nodes_df.at[nd_idx,'time'] - (nodes_df.at[nd_idx,'time'] - min_coal_time)/2 # can just pick a random time between parent and child
-                #time = nodes_df.at[nd_idx,'time'] - (nodes_df.at[nd_idx,'time'] - min_coal_time) * 0.01
-                new_coal_node = {'flags': 0, 'population': -1, 'individual': -1, 'time':time, 'metadata':time} # add extra edge for old parent and split node
-                nodes_df = pd.concat([nodes_df, pd.DataFrame([new_coal_node])], ignore_index=True)
-                new_node_index = len(nodes_df.index) - 1
-                
-                for child_nd in changing_children:
-                    "Split edge with deeper_parent and child node into two edges"
-                    edges_df = split_edge(edges_df,nd_idx,new_node_index,child_nd)
-                
-                # Add recombination event if necessary -- never implemented
-                # Find recomb breakpoint by extent of parent-child relationships  
-                # child1_edges = edges_df.loc[(edges_df['parent'] == nd_idx) & (edges_df['child'] == changing_children[0])]
-                # child2_edges = edges_df.loc[(edges_df['parent'] == nd_idx) & (edges_df['child'] == changing_children[1])]
-                # if child1_edges.left.min() < child2_edges.left.min():
-                #     rec_breakpoint = child1_edges.right.max() # if left of conflicting edges
-                # elif child1_edges.left.min() > child2_edges.left.min(): # replace with genome length param
-                #     rec_breakpoint = child1_edges.left.min() # if right of conflicting edges
-                # else:
-                #     # Not sure if this can ever happen
-                #     print('Could not localize recomb event based on child-recent_parent start/end')
-                
-                # add two rec nodes to nodes_df
-                # min_rec_time = max(nodes_df.at[changing_children[0],'time'],nodes_df.at[changing_children[1],'time'])
-                # time = nodes_df.at[nd_idx,'time'] - (nodes_df.at[nd_idx,'time'] - min_rec_time)/2 # can just pick a random time between parent and child
-                # new_rec_node = {'flags': RECOMB_FLAG, 'population': -1, 'individual': -1, 'time':time, 'metadata':time} # add extra edge for old parent and split node
-                # nodes_df = nodes_df.append(new_rec_node, ignore_index = True)
-                # left_recomb_parent = len(nodes_df.index) - 1
-                # nodes_df = nodes_df.append(new_rec_node, ignore_index = True)
-                # right_recomb_parent = len(nodes_df.index) - 1
-                
-                # for child_nd in changing_children:
-                #     edges_df = split_edge_on_rec(edges_df,nd_idx,child_nd,left_recomb_parent,right_recomb_parent,rec_breakpoint)
-                    
-                # Resort nodes_df in chronological order an re-index parents/children in edges_df
-                nodes_df, edges_df = resort_dfs(tip_count, nodes_df, edges_df)
-                
-        nd_idx -= 1
-        
-    return nodes_df, edges_df
-
-def tree2nodesdf(tree, prev_node_df=pd.DataFrame()):
-
+def tree2nodesdf(
+    tree,
+    prev_node_df=pd.DataFrame(),
+    tree_units=TREE_UNITS_SUBSTITUTIONS,
+    clade_id_map=None,
+    uid_bitmasks=None,
+):
     """
         Converts tree into nodes dataframe compatible with ts.tables.nodes.
-        Unique node ids are assigned to each node based on edge_bitmasks for coalescent nodes 
-        or a cumulative negative counter for recombination events.
-        Also checks if unique id already exists in previous nodes_df
-        If it does, checks node height equality and assigns new unique id to nodes with different heights
+        Coalescent nodes are matched across adjacent segments first by exact
+        ``(split_bitmask, age)`` and second (for ancestral coalescent events above
+        a recombination/reassortment whose descendant set changed by the moved
+        subtree) by exact coalescent timestamp among unused, taxon-overlapping
+        coalescent nodes. Within-tree collisions and disjoint-clade merges are
+        never permitted.
     """
-    
+    mode = _normalize_converter_tree_units(tree_units)
+
     # Collect rows first to avoid concat-on-empty warnings and then build the DataFrame once
     node_rows = []
-    
-    # Encode bipartitions -- used fo unique node ids
+
+    # Encode bipartitions -- used for unique node ids
     tree.encode_bipartitions(suppress_unifurcations=False)
-    
-    # Calculate node ages in tree
-    tree.calc_node_ages(ultrametricity_precision=False)
-    
-    # Set negative counter for unique recombination node ids
+
+    # Calculate chronologically consistent node ages (preserving dated tip ages when dated)
+    calc_consistent_node_ages(tree, tree_units=mode)
+
+    # Set negative counter for unique recombination node ids and collision-free fresh IDs
+    min_fresh_uid = 1 << max(1, len(tree.taxon_namespace) + 1)
     if not prev_node_df.empty:
-        min_id = prev_node_df.unique_id.min()
-        if min_id < 0:
-            recomb_id = min_id - 1    
-        else:
-            recomb_id = -1           
+        min_id = int(prev_node_df['unique_id'].min())
+        recomb_id = min_id - 1 if min_id < 0 else -1
+        next_fresh_uid = max(int(prev_node_df['unique_id'].max()), min_fresh_uid) + 1
+        prev_sample_times = {
+            int(uid): float(t)
+            for uid, flg, t in zip(
+                prev_node_df['unique_id'], prev_node_df['flags'], prev_node_df['time']
+            )
+            if int(flg) & SAMPLE_FLAG
+        }
+        prev_uid_times = {
+            int(uid): float(t)
+            for uid, t in zip(prev_node_df['unique_id'], prev_node_df['time'])
+        }
+        prev_coal_by_time = {}
+        for uid, flg, t in zip(
+            prev_node_df['unique_id'], prev_node_df['flags'], prev_node_df['time']
+        ):
+            if int(flg) == 0:
+                prev_coal_by_time.setdefault(float(t), []).append(int(uid))
+        prev_coal_times = sorted(prev_coal_by_time)
     else:
         recomb_id = -1
-    
+        next_fresh_uid = min_fresh_uid + 1
+        prev_sample_times = {}
+        prev_uid_times = {}
+        prev_coal_by_time = {}
+        prev_coal_times = []
+
+    if clade_id_map is None:
+        clade_id_map = {}
+    if uid_bitmasks is None:
+        uid_bitmasks = {}
+    used_in_this_tree = set()
+
     # Process each node in reverse chronological order
     for node in tree.ageorder_node_iter():
-        
-        children = list(node.child_nodes())
-        unique_id = node.edge.split_bitmask
 
-        if len(children) == 0: # node is a sampled tip
+        children = list(node.child_nodes())
+        bitmask = int(node.edge.split_bitmask)
+        age = float(node.age)
+
+        if len(children) == 0:  # node is a sampled tip
             flags = SAMPLE_FLAG
             metadata = str(node.taxon.label)
-            node_rows.append({'flags':flags, 'time':node.age, 'population':-1, 'metadata':metadata, 'unique_id':unique_id})
-            node.unique_id = unique_id
-        elif len(children) == 1: # node is recombination event
-            flags = RECOMB_FLAG # recomb_flag
-            node_rows.append({'flags':flags, 'time':node.age, 'population':-1, 'metadata':None, 'unique_id':recomb_id})
+            if bitmask in prev_sample_times:
+                age = prev_sample_times[bitmask]
+                node.age = age
+            node_rows.append({'flags': flags, 'time': age, 'population': -1, 'metadata': metadata, 'unique_id': bitmask})
+            node.unique_id = bitmask
+            used_in_this_tree.add(bitmask)
+        elif len(children) == 1:  # node is recombination event
+            flags = RECOMB_FLAG
+            node_rows.append({'flags': flags, 'time': age, 'population': -1, 'metadata': None, 'unique_id': recomb_id})
             node.unique_id = recomb_id
-            recomb_id -= 1 # decrement recombinant node unique id counter
-        else: # Coalescent node
+            used_in_this_tree.add(recomb_id)
+            recomb_id -= 1  # decrement recombinant node unique id counter
+        else:  # Coalescent node
             flags = 0
-            if not prev_node_df.empty:
-                
-                # Check if duplicate node with same unique_id but different coal time exists
-                duplicate = prev_node_df.loc[prev_node_df['unique_id'] == unique_id]
-                if not duplicate.empty:
-                    if duplicate.iloc[0].time != node.age:
-                        # Assign new unique id for duplicate nodes with different coal times
-                        max_unique_id = prev_node_df.unique_id.max()
-                        unique_id = int(max_unique_id + unique_id)
-                        
-                # Check if coal event with same time exists
-                # TODO: Check if this causes problem if a coal event with the same time exists but is not topologically equivalent
-                coal_time_duplicates = prev_node_df[(prev_node_df['flags']==0) & (prev_node_df['time']==node.age)]
-                if not coal_time_duplicates.empty:
-                    unique_id = coal_time_duplicates.iloc[0].unique_id
-                
-            node_rows.append({'flags':flags, 'time':node.age, 'population':-1, 'metadata':None, 'unique_id':unique_id})
+            clade_key = (bitmask, age)
+            matched_uid = None
+
+            if clade_key in clade_id_map and clade_id_map[clade_key] not in used_in_this_tree:
+                matched_uid = clade_id_map[clade_key]
+            elif (
+                bitmask in prev_uid_times
+                and math.isclose(prev_uid_times[bitmask], age, rel_tol=1e-9, abs_tol=1e-12)
+                and bitmask not in used_in_this_tree
+            ):
+                matched_uid = bitmask
+                age = prev_uid_times[bitmask]
+                node.age = age
+            elif age > 0.0 and prev_coal_times:
+                # Ancestral coalescent events above a recombination share the same
+                # coalescent timestamp (up to ~1e-11 floating-point roundoff from
+                # branch-length subtraction/re-summation) even though their clade
+                # bitmask differs by the moved subtree. Match only against unused
+                # coalescent nodes whose descendant taxa overlap (highest Jaccard)
+                # using O(log M) bisect windowing on sorted timestamps.
+                best_score = (0.0, 0)
+                matched_time = None
+                rel_tol = 1e-9
+                abs_tol = 1e-12
+                tol = max(abs_tol, rel_tol * age / (1.0 - rel_tol)) * (1.0 + 1e-9)
+                lo_idx = bisect.bisect_left(prev_coal_times, age - tol)
+                hi_idx = bisect.bisect_right(prev_coal_times, age + tol)
+                for pos in range(lo_idx, hi_idx):
+                    prev_t = prev_coal_times[pos]
+                    if not math.isclose(prev_t, age, rel_tol=rel_tol, abs_tol=abs_tol):
+                        continue
+                    for cand_uid in prev_coal_by_time[prev_t]:
+                        if cand_uid in used_in_this_tree:
+                            continue
+                        cand_mask = uid_bitmasks.get(cand_uid, cand_uid if cand_uid < min_fresh_uid else 0)
+                        overlap = (cand_mask & bitmask).bit_count()
+                        if overlap == 0:
+                            continue
+                        union = (cand_mask | bitmask).bit_count()
+                        score = (overlap / union if union else 0.0, overlap)
+                        if score > best_score:
+                            best_score = score
+                            matched_uid = cand_uid
+                            matched_time = prev_t
+                if matched_uid is not None and matched_time is not None:
+                    age = matched_time
+                    node.age = age
+
+            if matched_uid is not None:
+                unique_id = matched_uid
+            elif bitmask not in prev_uid_times and bitmask not in used_in_this_tree:
+                unique_id = bitmask
+            else:
+                unique_id = next_fresh_uid
+                next_fresh_uid += 1
+
+            clade_id_map[clade_key] = unique_id
+            uid_bitmasks[unique_id] = uid_bitmasks.get(unique_id, 0) | bitmask
+            prev_uid_times[unique_id] = age
+            used_in_this_tree.add(unique_id)
+
+            node_rows.append({'flags': flags, 'time': age, 'population': -1, 'metadata': None, 'unique_id': unique_id})
             node.unique_id = unique_id
 
-    nodes_df = pd.DataFrame(node_rows, columns=['flags', 'time', 'population', 'metadata','unique_id'])
+    nodes_df = pd.DataFrame(node_rows, columns=['flags', 'time', 'population', 'metadata', 'unique_id'])
 
-    return nodes_df, tree                 
+    return nodes_df, tree
 
-def tree2edgedf(tree,left,right,id_dict):
-    
+
+def tree2edgedf(tree, left, right, id_dict):
     """
         Converts tree into edges dataframe compatible with ts.tables.edges.
-    """   
-    
+    """
     edge_rows = []
     for node in tree.ageorder_node_iter():
         children = list(node.child_nodes())
         parent_id = id_dict[node.unique_id]
         for child in children:
             child_id = id_dict[child.unique_id]
-            edge_rows.append({'left':left, 'right':right, 'parent':parent_id, 'child':child_id, 'parent_unique_id':node.unique_id, 'child_unique_id':child.unique_id})
-    edges_df = pd.DataFrame(edge_rows, columns=['left', 'right', 'parent', 'child','parent_unique_id','child_unique_id'])
+            edge_rows.append({
+                'left': left,
+                'right': right,
+                'parent': parent_id,
+                'child': child_id,
+                'parent_unique_id': node.unique_id,
+                'child_unique_id': child.unique_id,
+            })
+    edges_df = pd.DataFrame(
+        edge_rows,
+        columns=['left', 'right', 'parent', 'child', 'parent_unique_id', 'child_unique_id'],
+    )
 
-    return edges_df     
+    return edges_df
 
 
-def reindex_edgedf(edge_df,id_dict):
-    
+def reindex_edgedf(edge_df, id_dict):
     """
         Reindex parent/child ids in edge table based on new id_dict
         id_dict maps unique_ids -> updated node ids
     """
-
     reindexed = edge_df.copy()
     try:
         reindexed['parent'] = [
@@ -541,277 +648,66 @@ def reindex_edgedf(edge_df,id_dict):
     return reindexed.astype({"parent": int, "child": int})
 
 
-def df2TreeTables(edge_df,node_df,total_length):
-    
+def df2TreeTables(edge_df, node_df, total_length, tree_units=TREE_UNITS_SUBSTITUTIONS):
     """
-        Convert pandas dataframe to tskit tree tables
+        Convert pandas dataframe to sorted tskit TableCollection.
     """
-    
-    tables = tskit.TableCollection(total_length)
-    for index, row in edge_df.iterrows():
-        tables.edges.add_row(row['left'], row['right'], int(row['parent']), int(row['child']))  
-    for index, row in node_df.iterrows():
-        tables.nodes.add_row(flags=int(row['flags']), time=row['time'], population=int(row['population'])) 
-        #tables.nodes.add_row(flags=int(row['flags']), time=row['time'], population=int(row['population']), metadata=row['metadata'])        
+    tables = _build_tables_from_dfs(edge_df, node_df, total_length, tree_units=tree_units)
     tables.sort()
-    
     return tables
 
 
 def treeTables2df(tables):
-    
     """
-        Convert tskit tree tables to pandas dataframe
+        Convert tskit tree tables to pandas dataframe.
     """
-    
-    "As pandas dataframe"
-    edges_dict = {'left':tables.edges.left,
-                  'right':tables.edges.right,
-                  'parent':tables.edges.parent,
-                  'child':tables.edges.child}
+    edges_dict = {
+        'left': tables.edges.left,
+        'right': tables.edges.right,
+        'parent': tables.edges.parent,
+        'child': tables.edges.child,
+    }
     edges_df = pd.DataFrame.from_dict(edges_dict)
-    
-    nodes_dict = {'flags':tables.nodes.flags,
-                  'population':tables.nodes.population,
-                  'individual':tables.nodes.individual,
-                  'time':tables.nodes.time,
-                  'metadata':[None] * len(tables.nodes)}
+
+    decoded_metadata = []
+    for node in tables.nodes:
+        meta = node.metadata
+        if isinstance(meta, dict):
+            decoded_metadata.append(meta.get("name"))
+        else:
+            decoded_metadata.append(None)
+
+    nodes_dict = {
+        'flags': tables.nodes.flags,
+        'population': tables.nodes.population,
+        'individual': tables.nodes.individual,
+        'time': tables.nodes.time,
+        'metadata': decoded_metadata,
+    }
     nodes_df = pd.DataFrame.from_dict(nodes_dict)
-    
+
     return edges_df, nodes_df
 
-def check_time_constraints(edge_df,node_df):
 
+def fix_time_constraints(edge_df, node_df, epsilon=None, max_iterations=200):
     """
-        Check to make sure parent/child nodes are in chronological order in node/edge dfs
-        TODO: Not currently used -- can remove in future
-    """
-
-    for index, row in edge_df.iterrows():
-        parent = int(row['parent'])
-        child = int(row['child'])
-        parent_time = node_df.iloc[parent].time
-        child_time = node_df.iloc[child].time
-        if child_time > parent_time:
-            print("WARNING: child node time is greater than parent node time for child " + str(child) + " and parent " + str(parent))
-
-
-def fix_time_constraints(edge_df, node_df, epsilon=1e-6):
-    """
-        Fix time constraint violations by adjusting parent node times.
+        Fix time constraint violations by adjusting parent node times while keeping
+        paired recombinant parents synchronized at identical timestamps.
         tskit requires that time[parent] > time[child] for all edges.
-
-        Uses a bottom-up approach: for each node, ensure its time is greater
-        than all its children's times. Process in order of current time to
-        handle cascading fixes properly.
-
-        Parameters:
-            edge_df: DataFrame with edge information
-            node_df: DataFrame with node information
-            epsilon: Minimum time difference between parent and child
-
-        Returns:
-            node_df: DataFrame with corrected node times
     """
-
-    # Reset index to ensure sequential integer indexing
-    node_df = node_df.reset_index(drop=True)
-
-    # Build a mapping of parent -> list of children
-    parent_to_children = {}
-    for index, row in edge_df.iterrows():
-        parent = int(row['parent'])
-        child = int(row['child'])
-        if parent not in parent_to_children:
-            parent_to_children[parent] = []
-        if child not in parent_to_children[parent]:
-            parent_to_children[parent].append(child)
-
-    total_fixes = 0
-    max_iterations = 200  # Increased limit
-
-    for iteration in range(max_iterations):
-        violations_fixed = 0
-
-        # Process nodes in order of time (lowest/youngest first)
-        # This ensures children are processed before parents
-        node_order = node_df['time'].argsort().values
-
-        for node_idx in node_order:
-            node_idx = int(node_idx)
-            if node_idx not in parent_to_children:
-                continue  # Leaf node, no children
-
-            children = parent_to_children[node_idx]
-            parent_time = node_df.iloc[node_idx]['time']
-
-            # Find the maximum child time
-            max_child_time = max(node_df.iloc[c]['time'] for c in children)
-
-            if parent_time <= max_child_time:
-                # Fix by moving parent time above max child time
-                new_parent_time = max_child_time + epsilon
-                node_df.iloc[node_idx, node_df.columns.get_loc('time')] = new_parent_time
-                violations_fixed += 1
-                total_fixes += 1
-
-        if violations_fixed == 0:
-            break
-
-    if iteration == max_iterations - 1:
-        logging.warning(f"Reached max iterations ({max_iterations}) while fixing time constraints. Some violations may remain.")
-        # Last resort: ensure strict ordering by sorting and adding epsilon offsets
-        unique_times = sorted(node_df['time'].unique())
-        time_map = {t: i * epsilon for i, t in enumerate(unique_times)}
-        node_df['time'] = node_df['time'].map(time_map)
-        logging.info("Applied strict time ordering as fallback")
-
+    node_df = node_df.reset_index(drop=True).copy()
+    times, total_fixes, iterations_used = _repair_node_times(
+        node_df['time'].to_numpy(dtype=float, copy=True),
+        node_df['flags'].to_numpy(dtype=np.int64, copy=False),
+        edge_df['parent'],
+        edge_df['child'],
+        epsilon=epsilon,
+        max_iterations=max_iterations,
+        edge_left=edge_df['left'] if 'left' in edge_df.columns else None,
+        edge_right=edge_df['right'] if 'right' in edge_df.columns else None,
+    )
+    node_df['time'] = times
     if total_fixes > 0:
-        logging.info(f"Fixed {total_fixes} time constraint violations in {iteration + 1} iteration(s)")
+        logging.info(f"Fixed {total_fixes} time constraint violations in {iterations_used} iteration(s)")
 
     return node_df
-
-def check_parent_child_intervals(edge_df,node_df):
-    
-    """
-        Check that each child only has one parent over each genomic interval
-    """
-
-    breakpoints = list(set(edge_df.left.values.tolist() + edge_df.right.values.tolist()))
-    breakpoints.sort()
-    for bp_idx in range(len(breakpoints)-1):
-        start_loc = breakpoints[bp_idx]
-        end_loc = breakpoints[bp_idx+1]
-        for node_idx, node in node_df.iterrows(): 
-            interval_parents = list(set(edge_df.loc[(edge_df['left'] <= start_loc) & (edge_df['right'] >= end_loc) & (edge_df['child'] == node_idx), 'parent'].tolist()))
-            if len(interval_parents) > 1:
-                logging.debug("Node " + str(node_idx) + "has more than two parents over interval: " + str(start_loc) + ":" + str(end_loc))
-
-
-def split_edge(edges_df,parent_nd,split_nd,child_nd):
-    
-    """
-        Split all edges in edges_df between parent_nd and child_nd by adding split_nd between them
-    """
-    
-    edges_to_split = edges_df.loc[(edges_df['parent'] == parent_nd) & (edges_df['child'] == child_nd)]
-    for edge_idx, edge in edges_to_split.iterrows(): 
-    
-        edges_df.loc[edge_idx,'parent'] = split_nd # replace old parent with split node
-        new_parent_edge = {'left': edge.left, 'right': edge.right, 'parent': parent_nd, 'child': split_nd} # add extra edge for old parent and split node
-        edges_df = pd.concat([edges_df, pd.DataFrame([new_parent_edge])], ignore_index=True)
-
-    edges_df = edges_df.astype({"parent": int, "child": int}) # wish we didn't have to do this!
-    return edges_df
-
-def split_edge_on_rec(edges_df,parent_nd,child_nd,left_recomb_parent,right_recomb_parent,rec_breakpoint):
-    
-    """
-        Split all edges in edges_df between parent_nd and child_nd by adding additional recombinant node (split_nd) between them
-        Whether left or right recombinant parent is used depends on whether edge is to left/right of breakpoint
-    """
-    
-    edges_to_split = edges_df.loc[(edges_df['parent'] == parent_nd) & (edges_df['child'] == child_nd)]
-    for edge_idx, edge in edges_to_split.iterrows(): 
-    
-        if edge.right <= rec_breakpoint:
-            rec_node = left_recomb_parent
-        else:
-            rec_node = right_recomb_parent    
-    
-        edges_df.loc[edge_idx,'parent'] = rec_node # replace old parent with split node
-        new_parent_edge = {'left': edge.left, 'right': edge.right, 'parent': parent_nd, 'child': rec_node} # add extra edge for old parent and split node
-        edges_df = pd.concat([edges_df, pd.DataFrame([new_parent_edge])], ignore_index=True)
-
-    edges_df = edges_df.astype({"parent": int, "child": int}) # wish we didn't have to do this!
-    return edges_df
-
-def check_conflicting_edges(edges_df,deeper_parents,recent_parent,child_nd):
-    
-    """
-        Check if adding recent_parent creates a conflicting parent-child edge
-        Such that the child has two parents in same genomic interval.
-        If it does, then we need to add another recombination event to reconcile the difference
-    """
-
-    conflict = False
-    for parent_nd in deeper_parents:
-        edges_to_split = edges_df.loc[(edges_df['parent'] == parent_nd) & (edges_df['child'] == child_nd)]
-        recent_parent_edges = edges_df.index[edges_df['child'] == recent_parent]
-        for ed_idx, ed in edges_to_split.iterrows():
-            for ped_idx in recent_parent_edges:
-                overlap = test_overlap(edges_df,ed_idx,ped_idx)
-                if overlap:
-                    conflict = True
-                    
-    return conflict
-
-def test_overlap(edges_df,idx1,idx2):
-    
-    """
-        Test if the span of two edges overlap over any genomic interval
-    """
-    
-    overlap = False
-    if edges_df.at[idx1,'left'] <= edges_df.at[idx2,'left']:
-        left_idx = idx1
-        right_idx = idx2
-    else:
-        left_idx = idx2
-        right_idx = idx1
-    if edges_df.at[left_idx,'right'] > edges_df.at[right_idx,'left']: # if overlap
-        overlap = True
-        
-    return overlap
-
-def resort_dfs(tip_count, nodes_df, edges_df):
-    
-    """
-        Resort nodes_df by time and then reindex parent/child nodes in edges_df 
-        But do not sort tip nodes or else tip taxon labels will change
-    """
-
-    tip_nodes_df = nodes_df.iloc[0:tip_count]
-    sorted_nodes_df = nodes_df.iloc[tip_count:len(nodes_df.index)]
-    sorted_nodes_df = sorted_nodes_df.sort_values('time', ignore_index=False)
-    old_indexes = list(range(tip_count)) + sorted_nodes_df.index.tolist()
-    nodes_df = pd.concat([tip_nodes_df, sorted_nodes_df], ignore_index=True)
-    id_dict = dict(zip(old_indexes, nodes_df.index))
-    for index, row in edges_df.iterrows():
-        edges_df.loc[index,'parent'] = id_dict[row.parent]
-        edges_df.loc[index,'child'] = id_dict[row.child]
-    
-    return nodes_df, edges_df
-
-def merged_overlapping_edges(edges_df):
-    
-    """
-        Check for and merge overlapping edges
-        This just sets overlapping edges to have same left/right
-        Still need to drop duplicates to revome redundant info
-        
-        TODO: Not currently used -- can remove in future
-    """
-    
-    for index, edge in edges_df.iterrows():
-        parent = edge['parent']
-        child = edge['child']
-        equiv_edges = edges_df.index[(edges_df['parent'] == parent) & (edges_df['child'] == child)]
-        for equiv_idx in equiv_edges:
-            if equiv_idx != index:
-                "Check for overlap"                     
-                if edges_df.at[index,'left'] <= edges_df.at[equiv_idx,'left']:
-                    left_idx = index
-                    right_idx = equiv_idx
-                else:
-                    left_idx = equiv_idx
-                    right_idx = index
-                if edges_df.at[left_idx,'right'] > edges_df.at[right_idx,'left']: # if overlap
-                    "Set left/right same for both edges so one will be dropped as a duplicate"
-                    #edges_df.loc[left_idx,'left'] = edges_df.at[left_idx,'left']
-                    edges_df.loc[right_idx,'left'] = edges_df.at[left_idx,'left']
-                    max_right = max(edges_df.at[left_idx,'right'], edges_df.at[right_idx,'right'])
-                    edges_df.loc[left_idx,'right'] = max_right
-                    edges_df.loc[right_idx,'right'] = max_right
-                    
-    return edges_df

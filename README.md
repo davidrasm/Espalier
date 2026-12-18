@@ -24,6 +24,13 @@ pip will install the other Python packages required by Espalier.
 
 However, Espalier also requires but is not packaged with RAxML-NG. Instructions for installing RAxML-NG can be found [here][raxml-ng].
 
+Espalier's Python runner prefers RAxML-NG v2 among executables on `PATH`, even
+when an older executable appears first. An explicit `raxml_path` takes precedence;
+`ESPALIER_RAXML_PATH` sets the project runner's default. The shell's `raxml-ng`
+command is not changed. If no v2 executable is found, the runner falls back to the
+first executable on `PATH`. Use an absolute v1 path when reproducing older runs.
+The existing quick-search default is retained.
+
 Simulation workflows require the optional simulation extra:
 ```
 $ pip install "Espalier[simulation]"

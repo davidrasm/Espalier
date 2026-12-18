@@ -14,6 +14,14 @@ FLU_SUBSAMPLED_DIR = REPO_ROOT / "TestFiles" / "FluTest_subsampled"
 FLU_SUBSAMPLED_ALIGNMENTS = FLU_SUBSAMPLED_DIR / "alignments"
 FLU_SUBSAMPLED_TREES = FLU_SUBSAMPLED_DIR / "trees"
 
+# Reduced 40-taxon build of the fixture above, for pipeline tests that want fast
+# feedback. An end-to-end run takes seconds instead of tens of minutes while still
+# covering discordant segment trees and a non-trivial MAF.
+# Regenerate with scripts/make_flu_smoke_fixture.py.
+FLU_SMOKE_DIR = REPO_ROOT / "TestFiles" / "FluTest_smoke"
+FLU_SMOKE_ALIGNMENTS = FLU_SMOKE_DIR / "alignments"
+FLU_SMOKE_TREES = FLU_SMOKE_DIR / "trees"
+
 
 def run_python_script(script_relative_path, args, cwd=None):
     script_path = REPO_ROOT / script_relative_path

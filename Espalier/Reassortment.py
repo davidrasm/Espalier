@@ -23,6 +23,8 @@ import dendropy
 from Bio import SeqIO
 from Bio.SeqRecord import SeqRecord
 
+from Espalier import TreeOps
+
 ANALYSIS_MODE_RECOMBINATION = "recombination"
 ANALYSIS_MODE_REASSORTMENT = "reassortment"
 ANALYSIS_MODES = {
@@ -30,6 +32,7 @@ ANALYSIS_MODES = {
     ANALYSIS_MODE_REASSORTMENT,
 }
 DATE_FORMAT = "%Y-%m-%d"
+TREE_FILE_EXTENSIONS = (".tre", ".nwk", ".newick", ".tree", ".treefile")
 
 
 @dataclass(frozen=True)
@@ -65,7 +68,7 @@ class PreparedAnalysisInputs:
 
 
 def sanitize_analysis_label(label: str) -> str:
-    normalized = re.sub(r"\s+", "-", label.strip())
+    normalized = re.sub(r"[\s:;,()'\"\[\]]+", "-", label.strip()).strip("-")
     if not normalized:
         raise ValueError("Isolate label cannot be empty after normalization")
     return normalized
@@ -112,25 +115,90 @@ def _tree_label_aliases(label: str) -> List[str]:
     return aliases
 
 
+def _strip_alignment_suffix(filename: str) -> str:
+    for suffix in (".fasta.aln", ".fa.aln", ".fasta", ".aln", ".fa"):
+        if filename.endswith(suffix):
+            return filename[: -len(suffix)]
+    return os.path.splitext(filename)[0]
+
+
+def _strip_tree_suffix(filename: str) -> Optional[str]:
+    for ext in TREE_FILE_EXTENSIONS:
+        if filename.endswith(ext):
+            return filename[: -len(ext)]
+    return None
+
+
 def find_matching_tree(seq_file: str, tree_dir: str) -> Optional[str]:
+    if not tree_dir or not os.path.isdir(tree_dir):
+        return None
+
     base = os.path.basename(seq_file)
-    patterns = [
-        base + ".tre",
-        base + ".rooted.tre",
-        base.replace(".fasta", ".tre").replace(".aln", ".tre"),
-        base.replace(".fasta", ".rooted.tre").replace(".aln", ".rooted.tre"),
-        base.replace("_aligned_common.fasta", "_tree_common_binary.tre"),
-        base.replace("_aligned_common.fasta", "_tree_common.tre"),
-    ]
+    stem = _strip_alignment_suffix(base)
+    patterns: List[str] = []
+    for template in (
+        f"{stem}_ML{{ext}}",
+        f"{stem}{{ext}}",
+        f"{stem}.rooted{{ext}}",
+        f"{base}{{ext}}",
+        f"{base}.rooted{{ext}}",
+        f"{base}_ML{{ext}}",
+    ):
+        for ext in TREE_FILE_EXTENSIONS:
+            patterns.append(template.format(ext=ext))
+
+    if "_aligned_common.fasta" in base:
+        for suffix in ("_tree_common_binary", "_tree_common"):
+            for ext in TREE_FILE_EXTENSIONS:
+                patterns.append(base.replace("_aligned_common.fasta", f"{suffix}{ext}"))
+
+    if stem.endswith("_aligned_common"):
+        clean_stem = stem[: -len("_aligned_common")]
+        for template in (
+            f"{clean_stem}_ML{{ext}}",
+            f"{clean_stem}{{ext}}",
+            f"{clean_stem}.rooted{{ext}}",
+        ):
+            for ext in TREE_FILE_EXTENSIONS:
+                patterns.append(template.format(ext=ext))
+
+    seen = set()
     for pattern in patterns:
+        if pattern in seen:
+            continue
+        seen.add(pattern)
         tree_file = os.path.join(tree_dir, pattern)
-        if os.path.exists(tree_file):
+        if os.path.isfile(tree_file):
             return tree_file
 
-    prefix = base.split(".")[0]
+    # Delimiter-bounded prefix fallback using the alignment stem (without
+    # splitting on arbitrary dots inside the stem, so e.g. 'flu.2024.HA.fasta'
+    # cannot match 'flu.2024.NA_ML.tre' and 'seg1.fasta' cannot match 'seg10_ML.tre').
+    prefixes = [stem]
+    if stem.endswith("_aligned_common"):
+        clean_stem = stem[: -len("_aligned_common")]
+        if clean_stem and clean_stem not in prefixes:
+            prefixes.append(clean_stem)
+
+    ext_rank = {ext: idx for idx, ext in enumerate(TREE_FILE_EXTENSIONS)}
+    candidates = []
     for candidate in sorted(os.listdir(tree_dir)):
-        if candidate.startswith(prefix) and candidate.endswith(".tre"):
-            return os.path.join(tree_dir, candidate)
+        cand_stem = _strip_tree_suffix(candidate)
+        if cand_stem is None:
+            continue
+        matched_ext = candidate[len(cand_stem):]
+        candidates.append((ext_rank.get(matched_ext, len(TREE_FILE_EXTENSIONS)), candidate, cand_stem))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    for prefix in prefixes:
+        for _, candidate, cand_stem in candidates:
+            if cand_stem == prefix or (
+                cand_stem.startswith(prefix)
+                and cand_stem[len(prefix)] in ("_", "-", ".")
+            ):
+                tree_file = os.path.join(tree_dir, candidate)
+                if os.path.isfile(tree_file):
+                    return tree_file
 
     return None
 
@@ -141,6 +209,7 @@ def load_segment_data(seq_file: str, isolate_field: int = 0, tree_file: Optional
     identities_by_full_label: Dict[str, HeaderIdentity] = {}
     identities_by_analysis_label: Dict[str, HeaderIdentity] = {}
     identities_by_tree_label: Dict[str, HeaderIdentity] = {}
+    secondary_tree_candidates: Dict[str, Dict[str, HeaderIdentity]] = defaultdict(dict)
 
     for record in SeqIO.parse(seq_file, "fasta"):
         full_label = record.description.strip()
@@ -172,6 +241,24 @@ def load_segment_data(seq_file: str, isolate_field: int = 0, tree_file: Optional
                     f"'{full_label}' would both match"
                 )
             identities_by_tree_label[alias] = identity
+
+        for fallback_token in (
+            record.id.strip(),
+            identity.isolate_key,
+            identity.analysis_label,
+        ):
+            if not fallback_token:
+                continue
+            for alias in _tree_label_aliases(fallback_token):
+                secondary_tree_candidates[alias][identity.full_label] = identity
+
+    # Register unambiguous secondary fallback aliases (record.id, isolate_key,
+    # analysis_label) without ever overriding exact full-label matches.
+    for alias, matched_identities in secondary_tree_candidates.items():
+        if alias in identities_by_tree_label:
+            continue
+        if len(matched_identities) == 1:
+            identities_by_tree_label[alias] = next(iter(matched_identities.values()))
 
     return SegmentData(
         seq_file=seq_file,
@@ -260,7 +347,14 @@ def _write_normalized_tree(segment_data: SegmentData, selected_labels: Sequence[
     if taxa_to_remove:
         tree.prune_taxa(taxa_to_remove)
     tree.suppress_unifurcations()
-    tree.write(path=output_file, schema="newick", suppress_annotations=True, suppress_rooting=True)
+    TreeOps.resolve_polytomies_deterministically(tree, min_branch_length=1e-9)
+    tree.write(
+        path=output_file,
+        schema="newick",
+        suppress_annotations=True,
+        suppress_rooting=True,
+        unquoted_underscores=True,
+    )
 
 
 def prepare_analysis_inputs(

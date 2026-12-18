@@ -1,4 +1,5 @@
 import csv
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -498,7 +499,7 @@ def test_run_em_return_contract(monkeypatch):
         lambda tree_path: tree_path,
     )
     monkeypatch.setattr(ARGBuilderModule, "_jitter_coal_times", lambda tree_path, displace_dt=0.0001: tree_path)
-    monkeypatch.setattr(ARGBuilderModule, "add_path_rec_nodes", lambda tree_path: (tree_path, 0))
+    monkeypatch.setattr(ARGBuilderModule, "add_path_rec_nodes", lambda tree_path, **kwargs: (tree_path, 0))
     fake_converter = lambda tree_path, tree_intervals: fake_ts
 
     default_result = builder.run_EM(
@@ -523,6 +524,8 @@ def test_run_em_return_contract(monkeypatch):
     assert len(tree_path_result) == 4
     assert tree_path_result[3] is not None
     assert len(tree_path_result[3]) == 1
+    assert builder.last_clean_tree_path is not None
+    assert len(builder.last_clean_tree_path) == 1
 
     diagnostics_result = builder.run_EM(
         ["tree"],
@@ -541,3 +544,55 @@ def test_run_em_return_contract(monkeypatch):
     assert diagnostics["estimate_status"] == "interior"
     assert diagnostics["rate_units"] == "per_site_per_generation"
     assert diagnostics["ts_converter"] == "fake"
+
+
+def test_reassortment_event_cluster_summary_writes_json_and_diagnostics(tmp_path):
+    taxa = dendropy.TaxonNamespace(["A", "B", "C", "D", "E"])
+    tree_a_1 = dendropy.Tree.get(
+        data="(((A,B),(C,D)),E);",
+        schema="newick",
+        rooting="default-rooted",
+        taxon_namespace=taxa,
+        preserve_underscores=True,
+    )
+    tree_b = dendropy.Tree.get(
+        data="(((A,B),C),(D,E));",
+        schema="newick",
+        rooting="default-rooted",
+        taxon_namespace=taxa,
+        preserve_underscores=True,
+    )
+    tree_a_2 = dendropy.Tree.get(
+        data="(((A,B),(C,D)),E);",
+        schema="newick",
+        rooting="default-rooted",
+        taxon_namespace=taxa,
+        preserve_underscores=True,
+    )
+    argb = SimpleNamespace(last_clean_tree_path=[tree_a_1, tree_b, tree_a_2])
+    seq_files = ["segment1.fasta", "segment2.fasta", "segment3.fasta"]
+
+    summary = RunArgAnalysis.summarize_reassortment_event_clusters(
+        argb,
+        seq_files,
+        str(tmp_path),
+        n_recomb=2,
+    )
+    diagnostics = {"n_recomb_events": 2}
+    RunArgAnalysis.add_reassortment_cluster_diagnostics(
+        diagnostics,
+        summary,
+        ordered_structural_recombination_events=2,
+    )
+
+    output_path = tmp_path / "reassortment_event_clusters.json"
+    assert output_path.exists()
+    saved = json.loads(output_path.read_text())
+    assert saved["event_cluster_count"] == 1
+    assert saved["segment_set_event_count"] == 1
+    assert diagnostics["maf_event_cluster_count"] == 1
+    assert diagnostics["segment_set_event_count"] == 1
+    assert diagnostics["segment_set_events"]
+    assert diagnostics["ordered_structural_recombination_events"] == 2
+    assert diagnostics["n_recomb_events"] == 2
+    assert diagnostics["segment_topology_groups"]

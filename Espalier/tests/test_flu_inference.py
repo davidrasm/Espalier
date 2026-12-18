@@ -4,6 +4,8 @@ import pytest
 import tskit
 
 from Espalier.tests.conftest import (
+    FLU_SMOKE_ALIGNMENTS,
+    FLU_SMOKE_TREES,
     FLU_SUBSAMPLED_ALIGNMENTS,
     FLU_SUBSAMPLED_TREES,
     extract_pipeline_signature,
@@ -14,18 +16,32 @@ from Espalier.tests.conftest import (
 
 
 pytestmark = [
-    pytest.mark.slow,
     pytest.mark.requires_raxml,
     pytest.mark.realdata,
     pytest.mark.skipif(not has_raxml(), reason="raxml-ng is required for inference benchmarks"),
 ]
 
 
-def test_flu_reassortment_pipeline_produces_expected_artifacts(tmp_path):
-    output_dir, completed = run_arg_analysis(
-        tmp_path / "flu_output",
+# The 40-taxon fixture runs end to end in seconds and covers every pipeline stage, so it
+# carries the default coverage. The 434-taxon fixture takes tens of minutes, so it is
+# marked slow (deselected by default) and can be requested with -m fullsize.
+FLU_FIXTURES = [
+    pytest.param(FLU_SMOKE_ALIGNMENTS, FLU_SMOKE_TREES, id="smoke_n40"),
+    pytest.param(
         FLU_SUBSAMPLED_ALIGNMENTS,
         FLU_SUBSAMPLED_TREES,
+        id="full_n434",
+        marks=[pytest.mark.slow, pytest.mark.fullsize],
+    ),
+]
+
+
+@pytest.mark.parametrize("alignments,trees", FLU_FIXTURES)
+def test_flu_reassortment_pipeline_produces_expected_artifacts(tmp_path, alignments, trees):
+    output_dir, completed = run_arg_analysis(
+        tmp_path / "flu_output",
+        alignments,
+        trees,
         extra_args=["--em-iters", "1", "--rec-rate", "1e-4"],
     )
 
@@ -37,7 +53,9 @@ def test_flu_reassortment_pipeline_produces_expected_artifacts(tmp_path):
     assert "Analysis mode: reassortment" in completed.stderr
     diagnostics = load_inference_diagnostics(output_dir)
     assert diagnostics["rate_model_name"] == "boundary_hotspot"
-    assert diagnostics["rate_units"] == "per_boundary_per_generation"
+    # The committed flu trees are RAxML trees in substitutions/site, so the pipeline's
+    # default divergence time unit applies.
+    assert diagnostics["rate_units"] == "per_boundary_per_substitution_site"
 
     if (output_dir / "arg_treesequence.trees").exists():
         ts = tskit.load(str(output_dir / "arg_treesequence.trees"))
@@ -50,17 +68,20 @@ def test_flu_reassortment_pipeline_produces_expected_artifacts(tmp_path):
         assert "Breakpoints:" in summary_text
 
 
-def test_flu_reassortment_pipeline_is_repeatable_at_coarse_artifact_level(tmp_path):
+@pytest.mark.parametrize("alignments,trees", FLU_FIXTURES)
+def test_flu_reassortment_pipeline_is_repeatable_at_coarse_artifact_level(
+    tmp_path, alignments, trees
+):
     first_output, _ = run_arg_analysis(
         tmp_path / "flu_run_1",
-        FLU_SUBSAMPLED_ALIGNMENTS,
-        FLU_SUBSAMPLED_TREES,
+        alignments,
+        trees,
         extra_args=["--em-iters", "1", "--rec-rate", "1e-4"],
     )
     second_output, _ = run_arg_analysis(
         tmp_path / "flu_run_2",
-        FLU_SUBSAMPLED_ALIGNMENTS,
-        FLU_SUBSAMPLED_TREES,
+        alignments,
+        trees,
         extra_args=["--em-iters", "1", "--rec-rate", "1e-4"],
     )
 

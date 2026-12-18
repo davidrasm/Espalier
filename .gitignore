@@ -3,19 +3,29 @@
 .pyc
 build/
 dist/
-Espalier.egg-info
-Espalier/__pycache__/
+*.egg-info/
+__pycache__/
+.pytest_cache/
 *.pyc
 
 # Data, generated outputs, and benchmark artifacts
-TestFiles/
+# Ignore the contents rather than the directory itself, so individual fixtures
+# can be re-included below.
+TestFiles/*
 FluTest*/
 SimulationBenchmarks/
 EmpiricalReassortmentBenchmarks/
+benchmark_outputs/
 benchmark_results.csv
 benchmark_summary.json
 benchmark_config.json
 arg_output_*/
 *.trees
+*.xml.state
+*.citations.txt
 /scripts/ab_testing/Outputs
 scripts/ab_testing/generate_results_pdf.py
+
+# Small committed fixture (152K) so the fast flu pipeline tests run on a fresh clone.
+# Regenerate with scripts/make_flu_smoke_fixture.py.
+!TestFiles/FluTest_smoke/

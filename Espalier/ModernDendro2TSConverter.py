@@ -4,28 +4,39 @@
 ##
 ## Copyright 2021-2022 David A. Rasmussen (drasmus@ncsu.edu)
 ##
-############################
+##########################
 
 """
 Modern TreeSequence conversion utilities.
 
-This module keeps the public behavior of ``Dendro2TSConverter.convert`` but
-uses table-array operations for time repairs and tskit's newer edge
-compression where available.
+Uses table-array operations for twin-preserving time repairs, collision-free
+clade identity mapping, explicit tskit time_units and JSON tip metadata, and
+safe haplotype extension without losing paired recombinant nodes.
 """
 
+from dataclasses import dataclass
 import logging
 import time
-from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import List, Optional, Tuple
 
-import numpy as np
-import pandas as pd
 import tskit
 
 import Espalier.Reconciler as ReconcilerModule
 from Espalier.ARGBuilder import _jitter_coal_times, add_path_rec_nodes
-from Espalier.ARGNodeTypes import RECOMBINANT_FLAG, count_recombinant_nodes
+from Espalier.ARGNodeTypes import (
+    count_recombinant_nodes,
+    get_nodes_flags,
+    summarize_recombination_events,
+)
+from Espalier.Dendro2TSConverter import (
+    _build_tables_from_dfs,
+    _merge_tree_path_dfs,
+    _normalize_converter_tree_units,
+    _repair_node_times,
+    _topological_time_repair,
+    resolve_tskit_time_units,
+)
+from Espalier.TreeTime import TREE_UNITS_SUBSTITUTIONS
 
 
 @dataclass
@@ -41,7 +52,11 @@ class ConversionMetrics:
     n_iterations: int = 0
 
 
-def prepare_tree_path(tree_path: List, displace_dt: float = 1e-4) -> List:
+def prepare_tree_path(
+    tree_path: List,
+    displace_dt: Optional[float] = None,
+    tree_units: str = TREE_UNITS_SUBSTITUTIONS,
+) -> List:
     has_recomb = any(
         len(list(node.child_node_iter())) == 1
         for tree in tree_path
@@ -50,47 +65,30 @@ def prepare_tree_path(tree_path: List, displace_dt: float = 1e-4) -> List:
 
     if not has_recomb:
         logging.info("Reconciling linked heights and adding recombination nodes before TreeSequence conversion")
-        tree_path = ReconcilerModule.reconcile_linked_heights(tree_path)
-        tree_path = _jitter_coal_times(tree_path, displace_dt=displace_dt)
-        tree_path, _ = add_path_rec_nodes(tree_path)
+        mode = _normalize_converter_tree_units(tree_units)
+        tree_path = ReconcilerModule.reconcile_linked_heights(tree_path, tree_units=mode)
+        tree_path = _jitter_coal_times(tree_path, displace_dt=displace_dt, tree_units=mode)
+        tree_path, _ = add_path_rec_nodes(tree_path, tree_units=mode)
 
     return tree_path
 
 
 def fix_time_constraints_vectorized(
     tables: tskit.TableCollection,
-    epsilon: float = 1e-6,
+    epsilon: Optional[float] = None,
     max_iterations: int = 200,
 ) -> Tuple[tskit.TableCollection, int, int]:
-    times = tables.nodes.time.copy()
-    edge_parent = tables.edges.parent
-    edge_child = tables.edges.child
-
-    parent_to_children: Dict[int, List[int]] = {}
-    for parent, child in zip(edge_parent, edge_child):
-        parent = int(parent)
-        child = int(child)
-        parent_to_children.setdefault(parent, [])
-        if child not in parent_to_children[parent]:
-            parent_to_children[parent].append(child)
-
-    total_fixes = 0
-    iterations_used = 0
-    for iteration in range(max_iterations):
-        iterations_used = iteration + 1
-        violations_fixed = 0
-        for node_idx in np.argsort(times, kind="mergesort"):
-            node_idx = int(node_idx)
-            children = parent_to_children.get(node_idx)
-            if not children:
-                continue
-            max_child_time = float(np.max(times[children]))
-            if times[node_idx] <= max_child_time:
-                times[node_idx] = max_child_time + epsilon
-                violations_fixed += 1
-                total_fixes += 1
-        if violations_fixed == 0:
-            break
+    """Repair time[parent] > time[child] violations while keeping twin recombinant parents equal."""
+    times, total_fixes, iterations_used = _repair_node_times(
+        tables.nodes.time,
+        tables.nodes.flags,
+        tables.edges.parent,
+        tables.edges.child,
+        epsilon=epsilon,
+        max_iterations=max_iterations,
+        edge_left=tables.edges.left,
+        edge_right=tables.edges.right,
+    )
 
     tables.nodes.set_columns(
         flags=tables.nodes.flags,
@@ -103,48 +101,23 @@ def fix_time_constraints_vectorized(
     return tables, total_fixes, iterations_used
 
 
-def convert_with_metrics(tree_path, tree_intervals) -> Tuple[tskit.TreeSequence, ConversionMetrics]:
+def convert_with_metrics(
+    tree_path,
+    tree_intervals,
+    tree_units: str = TREE_UNITS_SUBSTITUTIONS,
+) -> Tuple[tskit.TreeSequence, ConversionMetrics]:
     metrics = ConversionMetrics()
     start_total = time.perf_counter()
 
-    tree_path = prepare_tree_path(tree_path)
+    mode = _normalize_converter_tree_units(tree_units)
+    tree_path = prepare_tree_path(tree_path, tree_units=mode)
 
-    from Espalier.Dendro2TSConverter import (
-        _sort_nodes_df,
-        reindex_edgedf,
-        tree2edgedf,
-        tree2nodesdf,
+    merged_edge_df, merged_node_df, total_length = _merge_tree_path_dfs(
+        tree_path, tree_intervals, tree_units=mode
     )
-
-    segments = len(tree_path)
-    tree = tree_path[0]
-    left_pos, right_pos = tree_intervals[0]
-    total_length = tree_intervals[-1][-1]
-
-    merged_node_df, tree = tree2nodesdf(tree)
-    id_dict = dict(zip([int(x) for x in merged_node_df['unique_id']], merged_node_df.index))
-    merged_edge_df = tree2edgedf(tree, left_pos, right_pos, id_dict)
-
-    for loc in range(1, segments):
-        tree = tree_path[loc]
-        left_pos, right_pos = tree_intervals[loc]
-
-        next_node_df, tree = tree2nodesdf(tree, prev_node_df=merged_node_df)
-        merged_node_df = pd.concat([merged_node_df, next_node_df], ignore_index=True)
-        merged_node_df.drop_duplicates(ignore_index=True, inplace=True)
-        merged_node_df = _sort_nodes_df(merged_node_df)
-
-        id_dict = dict(zip([int(x) for x in merged_node_df['unique_id']], merged_node_df.index))
-        merged_edge_df = reindex_edgedf(merged_edge_df, id_dict)
-
-        next_edge_df = tree2edgedf(tree, left_pos, right_pos, id_dict)
-        merged_edge_df = pd.concat([merged_edge_df, next_edge_df], ignore_index=True)
-
-    tables = tskit.TableCollection(total_length)
-    for _, row in merged_edge_df.iterrows():
-        tables.edges.add_row(row['left'], row['right'], int(row['parent']), int(row['child']))
-    for _, row in merged_node_df.iterrows():
-        tables.nodes.add_row(flags=int(row['flags']), time=row['time'], population=int(row['population']))
+    tables = _build_tables_from_dfs(
+        merged_edge_df, merged_node_df, total_length, tree_units=tree_units
+    )
 
     start_fix = time.perf_counter()
     tables, metrics.n_time_fixes, metrics.n_iterations = fix_time_constraints_vectorized(tables)
@@ -161,8 +134,18 @@ def convert_with_metrics(tree_path, tree_intervals) -> Tuple[tskit.TreeSequence,
     start_extend = time.perf_counter()
     try:
         if hasattr(ts, "extend_haplotypes"):
+            before_summary = summarize_recombination_events(ts)
+            before_unpaired = len(before_summary["unpaired_recomb_node_ids"])
+            before_n_events = int(before_summary["n_events"])
             extended_ts = ts.extend_haplotypes()
-            if extended_ts.num_edges <= ts.num_edges:
+            after_summary = summarize_recombination_events(extended_ts)
+            after_unpaired = len(after_summary["unpaired_recomb_node_ids"])
+            after_n_events = int(after_summary["n_events"])
+            if (
+                extended_ts.num_edges <= ts.num_edges
+                and after_unpaired <= before_unpaired
+                and after_n_events == before_n_events
+            ):
                 ts = extended_ts
     except Exception as e:
         logging.warning("extend_haplotypes failed: %s", e)
@@ -171,7 +154,7 @@ def convert_with_metrics(tree_path, tree_intervals) -> Tuple[tskit.TreeSequence,
     metrics.total_time = time.perf_counter() - start_total
     metrics.n_nodes = ts.num_nodes
     metrics.n_edges = ts.num_edges
-    metrics.n_recomb_nodes = count_recombinant_nodes(ts.tables.nodes.flags)
+    metrics.n_recomb_nodes = count_recombinant_nodes(get_nodes_flags(ts))
     logging.info(
         "Modern conversion complete: %s nodes, %s edges, %s recombinant nodes",
         metrics.n_nodes,
@@ -181,7 +164,21 @@ def convert_with_metrics(tree_path, tree_intervals) -> Tuple[tskit.TreeSequence,
     return ts, metrics
 
 
-def convert(tree_path, tree_intervals) -> tskit.TreeSequence:
-    ts, _ = convert_with_metrics(tree_path, tree_intervals)
+def convert(
+    tree_path,
+    tree_intervals,
+    tree_units: str = TREE_UNITS_SUBSTITUTIONS,
+) -> tskit.TreeSequence:
+    ts, _ = convert_with_metrics(tree_path, tree_intervals, tree_units=tree_units)
     return ts
 
+
+__all__ = [
+    "ConversionMetrics",
+    "_topological_time_repair",
+    "convert",
+    "convert_with_metrics",
+    "fix_time_constraints_vectorized",
+    "prepare_tree_path",
+    "resolve_tskit_time_units",
+]
