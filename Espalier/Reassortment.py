@@ -30,6 +30,7 @@ ANALYSIS_MODES = {
     ANALYSIS_MODE_REASSORTMENT,
 }
 DATE_FORMAT = "%Y-%m-%d"
+TREE_FILE_EXTENSIONS = (".tre", ".nwk", ".newick", ".tree", ".treefile")
 
 
 @dataclass(frozen=True)
@@ -65,7 +66,7 @@ class PreparedAnalysisInputs:
 
 
 def sanitize_analysis_label(label: str) -> str:
-    normalized = re.sub(r"\s+", "-", label.strip())
+    normalized = re.sub(r"[\s:;,()'\"\[\]]+", "-", label.strip()).strip("-")
     if not normalized:
         raise ValueError("Isolate label cannot be empty after normalization")
     return normalized
@@ -119,29 +120,45 @@ def _strip_alignment_suffix(filename: str) -> str:
     return os.path.splitext(filename)[0]
 
 
+def _strip_tree_suffix(filename: str) -> Optional[str]:
+    for ext in TREE_FILE_EXTENSIONS:
+        if filename.endswith(ext):
+            return filename[: -len(ext)]
+    return None
+
+
 def find_matching_tree(seq_file: str, tree_dir: str) -> Optional[str]:
     if not tree_dir or not os.path.isdir(tree_dir):
         return None
 
     base = os.path.basename(seq_file)
     stem = _strip_alignment_suffix(base)
-    patterns = [
-        f"{stem}_ML.tre",
-        f"{stem}.tre",
-        f"{stem}.rooted.tre",
-        f"{base}.tre",
-        f"{base}.rooted.tre",
-        f"{base}_ML.tre",
-        base.replace("_aligned_common.fasta", "_tree_common_binary.tre"),
-        base.replace("_aligned_common.fasta", "_tree_common.tre"),
-    ]
+    patterns: List[str] = []
+    for template in (
+        f"{stem}_ML{{ext}}",
+        f"{stem}{{ext}}",
+        f"{stem}.rooted{{ext}}",
+        f"{base}{{ext}}",
+        f"{base}.rooted{{ext}}",
+        f"{base}_ML{{ext}}",
+    ):
+        for ext in TREE_FILE_EXTENSIONS:
+            patterns.append(template.format(ext=ext))
+
+    if "_aligned_common.fasta" in base:
+        for suffix in ("_tree_common_binary", "_tree_common"):
+            for ext in TREE_FILE_EXTENSIONS:
+                patterns.append(base.replace("_aligned_common.fasta", f"{suffix}{ext}"))
+
     if stem.endswith("_aligned_common"):
         clean_stem = stem[: -len("_aligned_common")]
-        patterns.extend([
-            f"{clean_stem}_ML.tre",
-            f"{clean_stem}.tre",
-            f"{clean_stem}.rooted.tre",
-        ])
+        for template in (
+            f"{clean_stem}_ML{{ext}}",
+            f"{clean_stem}{{ext}}",
+            f"{clean_stem}.rooted{{ext}}",
+        ):
+            for ext in TREE_FILE_EXTENSIONS:
+                patterns.append(template.format(ext=ext))
 
     seen = set()
     for pattern in patterns:
@@ -161,12 +178,18 @@ def find_matching_tree(seq_file: str, tree_dir: str) -> Optional[str]:
         if clean_stem and clean_stem not in prefixes:
             prefixes.append(clean_stem)
 
-    candidates = sorted(os.listdir(tree_dir))
+    ext_rank = {ext: idx for idx, ext in enumerate(TREE_FILE_EXTENSIONS)}
+    candidates = []
+    for candidate in sorted(os.listdir(tree_dir)):
+        cand_stem = _strip_tree_suffix(candidate)
+        if cand_stem is None:
+            continue
+        matched_ext = candidate[len(cand_stem):]
+        candidates.append((ext_rank.get(matched_ext, len(TREE_FILE_EXTENSIONS)), candidate, cand_stem))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
     for prefix in prefixes:
-        for candidate in candidates:
-            if not candidate.endswith(".tre"):
-                continue
-            cand_stem = candidate[: -len(".tre")]
+        for _, candidate, cand_stem in candidates:
             if cand_stem == prefix or (
                 cand_stem.startswith(prefix)
                 and cand_stem[len(prefix)] in ("_", "-", ".")
@@ -184,6 +207,7 @@ def load_segment_data(seq_file: str, isolate_field: int = 0, tree_file: Optional
     identities_by_full_label: Dict[str, HeaderIdentity] = {}
     identities_by_analysis_label: Dict[str, HeaderIdentity] = {}
     identities_by_tree_label: Dict[str, HeaderIdentity] = {}
+    secondary_tree_candidates: Dict[str, Dict[str, HeaderIdentity]] = defaultdict(dict)
 
     for record in SeqIO.parse(seq_file, "fasta"):
         full_label = record.description.strip()
@@ -215,6 +239,24 @@ def load_segment_data(seq_file: str, isolate_field: int = 0, tree_file: Optional
                     f"'{full_label}' would both match"
                 )
             identities_by_tree_label[alias] = identity
+
+        for fallback_token in (
+            record.id.strip(),
+            identity.isolate_key,
+            identity.analysis_label,
+        ):
+            if not fallback_token:
+                continue
+            for alias in _tree_label_aliases(fallback_token):
+                secondary_tree_candidates[alias][identity.full_label] = identity
+
+    # Register unambiguous secondary fallback aliases (record.id, isolate_key,
+    # analysis_label) without ever overriding exact full-label matches.
+    for alias, matched_identities in secondary_tree_candidates.items():
+        if alias in identities_by_tree_label:
+            continue
+        if len(matched_identities) == 1:
+            identities_by_tree_label[alias] = next(iter(matched_identities.values()))
 
     return SegmentData(
         seq_file=seq_file,
@@ -292,6 +334,39 @@ def _write_normalized_alignment(segment_data: SegmentData, selected_labels: Sequ
     SeqIO.write(normalized_records, output_file, "fasta")
 
 
+def _sort_children_canonically(tree: dendropy.Tree) -> None:
+    """Sort children of multifurcating nodes canonically by descendant tip labels (iterative)."""
+    tip_labels = {}
+    for node in tree.postorder_node_iter():
+        if node.is_leaf():
+            label = node.taxon.label if node.taxon is not None else (node.label or "")
+            tip_labels[node] = (str(label),)
+        else:
+            children = node.child_nodes()
+            if len(children) > 2:
+                children.sort(key=lambda ch: (len(tip_labels[ch]), tip_labels[ch]))
+                node.set_child_nodes(children)
+            tip_labels[node] = tuple(sorted(lbl for ch in children for lbl in tip_labels[ch]))
+
+
+def _resolve_polytomies_deterministically(
+    tree: dendropy.Tree,
+    min_branch_length: float = 1e-9,
+) -> bool:
+    """Deterministically resolve multifurcations (>2 children) in place."""
+    if not any(len(node.child_nodes()) > 2 for node in tree.postorder_internal_node_iter()):
+        return False
+    existing_nodes = set(tree.postorder_node_iter())
+    _sort_children_canonically(tree)
+    tree.resolve_polytomies(limit=2, update_bipartitions=False)
+    if min_branch_length > 0.0:
+        for node in tree.postorder_node_iter():
+            if node not in existing_nodes and node.edge is not None:
+                if node.edge.length is None or node.edge.length < min_branch_length:
+                    node.edge.length = min_branch_length
+    return True
+
+
 def _write_normalized_tree(segment_data: SegmentData, selected_labels: Sequence[str], output_file: str) -> None:
     tree = _load_tree(segment_data.tree_file)
     selected_set = set(selected_labels)
@@ -303,7 +378,14 @@ def _write_normalized_tree(segment_data: SegmentData, selected_labels: Sequence[
     if taxa_to_remove:
         tree.prune_taxa(taxa_to_remove)
     tree.suppress_unifurcations()
-    tree.write(path=output_file, schema="newick", suppress_annotations=True, suppress_rooting=True)
+    _resolve_polytomies_deterministically(tree, min_branch_length=1e-9)
+    tree.write(
+        path=output_file,
+        schema="newick",
+        suppress_annotations=True,
+        suppress_rooting=True,
+        unquoted_underscores=True,
+    )
 
 
 def prepare_analysis_inputs(

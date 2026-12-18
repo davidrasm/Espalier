@@ -24,21 +24,49 @@ from Espalier.RAxMLConfig import resolve_raxml_path
 from Espalier.TreeTime import reroot_at_midpoint_preserving_taxa
 
 
+_RAXML_FORCE_FLAGS = "msa_allgaps,perf_threads"
+
+
+def _sort_children_canonically(tree):
+    """Sort children of multifurcating nodes canonically by descendant tip labels (iterative)."""
+    tip_labels = {}
+    for node in tree.postorder_node_iter():
+        if node.is_leaf():
+            label = node.taxon.label if node.taxon is not None else (node.label or "")
+            tip_labels[node] = (str(label),)
+        else:
+            children = node.child_nodes()
+            if len(children) > 2:
+                children.sort(key=lambda ch: (len(tip_labels[ch]), tip_labels[ch]))
+                node.set_child_nodes(children)
+            tip_labels[node] = tuple(sorted(lbl for ch in children for lbl in tip_labels[ch]))
+
+
 def serialize_tree_for_raxml(tree, min_branch_length=1e-9, branch_scale=1.0):
     """Serialize a DendroPy tree to RAxML-safe Newick without mutating it.
 
     Optionally scales branch lengths by ``branch_scale`` (used for dated trees so
     RAxML-NG evaluates them in substitutions/site rather than raw years/generations),
-    suppresses any singleton internal nodes on a lightweight clone if present,
-    clamps negative/sub-threshold edges, and writes unquoted underscores.
+    suppresses any singleton internal nodes and deterministically resolves any
+    multifurcations on a lightweight clone if present, clamps negative/sub-threshold
+    edges, and writes unquoted underscores.
     """
     scale = float(branch_scale)
     has_unifurcation = any(
         len(node.child_nodes()) == 1 for node in tree.postorder_internal_node_iter()
     )
-    target = TreeOps.clone_tree(tree) if has_unifurcation else tree
+    has_multifurcation = any(
+        len(node.child_nodes()) > 2 for node in tree.postorder_internal_node_iter()
+    )
+    needs_clone = has_unifurcation or has_multifurcation
+    target = TreeOps.clone_tree(tree) if needs_clone else tree
     if has_unifurcation:
         target.suppress_unifurcations(update_bipartitions=False)
+    if has_multifurcation or any(
+        len(node.child_nodes()) > 2 for node in target.postorder_internal_node_iter()
+    ):
+        _sort_children_canonically(target)
+        target.resolve_polytomies(limit=2, update_bipartitions=False)
 
     adjusted = []
     try:
@@ -59,7 +87,7 @@ def serialize_tree_for_raxml(tree, min_branch_length=1e-9, branch_scale=1.0):
             + "\n"
         )
     finally:
-        if not has_unifurcation:
+        if not needs_clone:
             for edge, original_length in adjusted:
                 edge.length = original_length
 
@@ -152,7 +180,7 @@ class RAxMLRunner(object):
                 '--prefix', temp_prefix,
                 '--opt-model', 'on',
                 '--opt-branches', opt_branches_arg,
-                '--force', 'msa_allgaps',
+                '--force', _RAXML_FORCE_FLAGS,
                 '--redo',
             ]
             self._run_subprocess(cmd_args, label="RAxML-NG model optimization")
@@ -198,7 +226,7 @@ class RAxMLRunner(object):
                 '--prefix', temp_prefix,
                 '--opt-model', opt_model_arg,
                 '--opt-branches', opt_branches_arg,
-                '--force', 'msa_allgaps',
+                '--force', _RAXML_FORCE_FLAGS,
                 '--redo',
             ]
             self._run_subprocess(cmd_args, label="RAxML-NG likelihood evaluation")
@@ -269,7 +297,7 @@ class RAxMLRunner(object):
                 "--opt-branches",
                 "off",
                 "--force",
-                "msa_allgaps",
+                _RAXML_FORCE_FLAGS,
                 "--precision",
                 str(prec),
                 "--redo",
@@ -491,10 +519,13 @@ class RAxMLRunner(object):
             has_unifurcation = any(
                 len(node.child_nodes()) == 1 for node in tree.postorder_internal_node_iter()
             )
+            has_multifurcation = any(
+                len(node.child_nodes()) > 2 for node in tree.postorder_internal_node_iter()
+            )
             # RAxML's Newick parser treats quotes around underscore labels as
             # literal characters. Serialize exact labels without those quotes.
             needs_label_serialization = any('_' in node.taxon.label for node in tree.leaf_node_iter())
-            if needs_fix or has_unifurcation or needs_label_serialization:
+            if needs_fix or has_unifurcation or has_multifurcation or needs_label_serialization:
                 logging.debug(f"Sanitizing RAxML tree serialization in {tree_file}")
                 sanitized_newick = serialize_tree_for_raxml(
                     tree, min_branch_length=min_branch_length
@@ -551,6 +582,7 @@ class RAxMLRunner(object):
                 '--prefix', temp_prefix,
                 '--threads', str(self.threads),
                 '--seed', str(self.seed),
+                '--force', _RAXML_FORCE_FLAGS,
                 '--redo',
             ])
             self._run_subprocess(cmd_args, label="RAxML-NG tree search")
