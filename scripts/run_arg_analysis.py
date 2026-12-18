@@ -31,6 +31,7 @@ import sys
 import tempfile
 import argparse
 import datetime
+import hashlib
 import logging
 import numpy as np
 
@@ -82,6 +83,7 @@ DEFAULT_REASSORTMENT_REC_RATE_PER_YEAR = 0.1
 DEFAULT_REASSORTMENT_RATE_UPPER_PER_YEAR = 3.0
 DEFAULT_REASSORTMENT_REC_RATE_PER_DIVERGENCE = 0.1
 DEFAULT_REASSORTMENT_RATE_UPPER_PER_DIVERGENCE = 500.0
+MAX_REASSORTMENT_TRELLIS_SAMPLE_SIZE = 16
 
 TREE_TIME_UNIT_DIVERGENCE = "divergence"
 TREE_TIME_UNIT_SUBSTITUTIONS = "substitutions"
@@ -455,8 +457,10 @@ def apply_order_invariant_rate_estimate(
     per_boundary_rate = float(np.clip(unconstrained_per_boundary_rate, lower, upper))
 
     diagnostics["exposure_source"] = exposure_source
-    diagnostics["scar_mle_rate"] = mle_rate
-    diagnostics["scar_mle_status"] = diagnostics.get("estimate_status")
+    diagnostics["scar_mle_rate"] = diagnostics.get("scar_mle_rate", mle_rate)
+    diagnostics["scar_mle_status"] = diagnostics.get(
+        "scar_mle_status", diagnostics.get("estimate_status")
+    )
     diagnostics["recomb_exposure"] = per_boundary_exposure
     diagnostics["genome_exposure"] = float(genome_exposure)
     if mean_tree_length is not None:
@@ -1803,6 +1807,19 @@ def _resolve_input_dir(path_arg, base_dir, default_subpath):
     return cwd_candidate
 
 
+def _canonical_content_order(paths):
+    """Order file paths canonically by file content hash (independent of filename or list order)."""
+    def _key(path):
+        if os.path.isfile(path):
+            h = hashlib.sha256()
+            with open(path, "rb") as handle:
+                h.update(handle.read())
+            return (1, os.path.getsize(path), h.hexdigest())
+        return (0, 0, str(path))
+
+    return sorted(paths, key=_key)
+
+
 def main():
     """Main analysis pipeline."""
 
@@ -1941,8 +1958,14 @@ def main():
             logger.info("Preflight report saved: %s (--preflight-only set; exiting).", preflight_path)
             return output_dir
 
-        # Build consensus reference tree
-        ref = get_reference_tree(ml_tree_files, output_dir)
+        # Build consensus reference tree (canonical content ordering in reassortment mode
+        # ensures 100% invariance to arbitrary segment filename/list order on split-support ties).
+        ref_input_trees = (
+            _canonical_content_order(ml_tree_files)
+            if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT
+            else ml_tree_files
+        )
+        ref = get_reference_tree(ref_input_trees, output_dir)
 
         # Initialize Espalier components
         logger.info("\nInitializing Espalier components...")
@@ -1974,10 +1997,15 @@ def main():
                 float(args.clock_rate),
             )
         if args.model.strip().lower() == "auto":
+            model_fit_seq_files = (
+                _canonical_content_order(seq_files)
+                if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT
+                else seq_files
+            )
             fit_substitution_model(
                 raxml,
                 ref,
-                seq_files,
+                model_fit_seq_files,
                 temp_dir,
                 tree_time_unit=TREE_TIME_UNIT,
                 clock_rate=raxml_clock_rate,
@@ -2007,7 +2035,9 @@ def main():
             "trellis_opt_branches": args.trellis_opt_branches,
         }
         if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT:
-            argb_kwargs["max_sample_size"] = max(10, BEAM_WIDTH or 10)
+            argb_kwargs["max_sample_size"] = min(
+                MAX_REASSORTMENT_TRELLIS_SAMPLE_SIZE, max(10, BEAM_WIDTH or 10)
+            )
             argb_kwargs["independent_segments"] = True
         argb = ARGBuilder(reconciler, raxml, **argb_kwargs)
 

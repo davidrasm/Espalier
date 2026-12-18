@@ -635,7 +635,47 @@ def test_dated_reassortment_clock_rate_guard_independent_segments_and_max_sample
     assert captured["argb_kwargs"]["independent_segments"] is True
     assert captured["argb_kwargs"]["max_sample_size"] == 16
 
-    # 2. Dated recombination with --clock-rate 0.003 remains 100% unchanged.
+    # 2. Default --beam-width (256) caps ARGBuilder max_sample_size at 16 while preserving
+    #    Reconciler's beam_width=256 (avoiding 256x256 trellis explosion).
+    captured.clear()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_arg_analysis.py",
+            "--alignments", str(aln_dir),
+            "--trees", str(tree_dir),
+            "--output", str(tmp_path / "out_reassort_default_bw"),
+            "--analysis-mode", "reassortment",
+            "--tree-time-unit", "dated",
+            "--skip-em",
+        ],
+    )
+    RunArgAnalysis.main()
+    assert captured["reconciler_kwargs"]["beam_width"] == 256
+    assert captured["argb_kwargs"]["max_sample_size"] == RunArgAnalysis.MAX_REASSORTMENT_TRELLIS_SAMPLE_SIZE
+    assert captured["argb_kwargs"]["max_sample_size"] <= 16
+
+    # 3. Explicit small --beam-width (e.g. 12) propagates without exceeding the cap.
+    captured.clear()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_arg_analysis.py",
+            "--alignments", str(aln_dir),
+            "--trees", str(tree_dir),
+            "--output", str(tmp_path / "out_reassort_bw12"),
+            "--analysis-mode", "reassortment",
+            "--tree-time-unit", "dated",
+            "--beam-width", "12",
+            "--skip-em",
+        ],
+    )
+    RunArgAnalysis.main()
+    assert captured["argb_kwargs"]["max_sample_size"] == 12
+
+    # 4. Dated recombination with --clock-rate 0.003 remains 100% unchanged.
     captured.clear()
     monkeypatch.setattr(
         sys,

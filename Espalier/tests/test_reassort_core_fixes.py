@@ -924,3 +924,205 @@ def test_recombination_mode_behavior_and_monkeypatch_sentinels_unchanged(tmp_pat
     assert "Previous" in src_leg[1]
     assert "ML" in src_leg[0] and "ML" in src_leg[1]
     assert any("temp_concat_seqs.fasta" in p for p in seen_concat_files)
+
+
+# ---------------------------------------------------------------------------
+# 5. Symmetric _get_rSPR_array & end-to-end order-invariant boundary_mode selection/EM
+# ---------------------------------------------------------------------------
+
+
+def test_symmetric_rspr_array_caches_unordered_pairs_and_matches_min_direction():
+    ns = dendropy.TaxonNamespace(list("ABCDEFGH"))
+    t1 = _tree(
+        "((((A:0.1,B:0.1):0.1,C:0.2):0.1,(D:0.1,E:0.1):0.2):0.1,((F:0.1,G:0.1):0.1,H:0.2):0.2);",
+        ns,
+    )
+    t2 = _tree(
+        "((((A:0.1,F:0.1):0.1,D:0.2):0.1,(B:0.1,G:0.1):0.2):0.1,((C:0.1,E:0.1):0.1,H:0.2):0.2);",
+        ns,
+    )
+    t3 = _tree(
+        "((((A:0.1,H:0.1):0.1,E:0.2):0.1,(C:0.1,F:0.1):0.2):0.1,((B:0.1,D:0.1):0.1,G:0.2):0.2);",
+        ns,
+    )
+
+    arr = ARGBuilderMod._get_rSPR_array([[t1, t2, t3], [t1, t2, t3]])
+    mat = arr[1]
+    assert mat.shape == (3, 3)
+    # Matrix must be strictly symmetric with zero diagonal and equal min(d(i,j), d(j,i)).
+    assert np.array_equal(mat, mat.T)
+    assert np.all(np.diag(mat) == 0.0)
+    trees = [t1, t2, t3]
+    for i in range(3):
+        for j in range(i + 1, 3):
+            expected = float(min(MAF.get_spr_dist(trees[i], trees[j]), MAF.get_spr_dist(trees[j], trees[i])))
+            assert mat[i, j] == expected
+            assert mat[j, i] == expected
+    assert _ORIG_GET_RSPR_ARRAY is ARGBuilderMod._get_rSPR_array
+
+
+def test_boundary_mode_selection_and_em_are_bit_for_bit_segment_order_invariant(tmp_path):
+    """End-to-end reconstruct_ARG + multi-iter run_EM in boundary_mode=True must be 100% order-invariant."""
+    from Espalier.ReassortmentEvents import cluster_reassortment_events
+    from Espalier.SCARLikelihood import BoundarySCAR
+
+    ns = dendropy.TaxonNamespace(list("ABCDEF"))
+    # Four distinct dated trees with shared non-adjacent clade topologies (seg1 & seg3 share t_reassort).
+    t_ref = _tree(
+        "(((A:1.0,B:1.0):1.5,C:2.5):1.5,(D:2.0,(E:1.0,F:1.0):1.0):2.0);", ns
+    )
+    t_reassort = _tree(
+        "(((A:1.0,D:1.0):1.2,C:2.2):1.8,(B:2.2,(E:1.0,F:1.0):1.2):1.8);", ns
+    )
+    t_other = _tree(
+        "(((A:1.0,B:1.0):1.4,E:2.4):1.6,(D:2.0,(C:1.0,F:1.0):1.0):2.0);", ns
+    )
+    k_ref = _rooted_topology_key(t_ref)
+    k_reassort = _rooted_topology_key(t_reassort)
+    k_other = _rooted_topology_key(t_other)
+    assert len({k_ref, k_reassort, k_other}) == 3
+
+    seg_trees_map = {
+        "seg0": t_ref,
+        "seg1": t_reassort,
+        "seg2": t_other,
+        "seg3": t_reassort,
+    }
+    seg_seq_content = {
+        "seg0": "AAAA" * 10,
+        "seg1": "CCCC" * 12,
+        "seg2": "GGGG" * 8,
+        "seg3": "TTTT" * 15,
+    }
+    seg_tree_files = {}
+    seg_seq_files = {}
+    for name, tr in seg_trees_map.items():
+        tf = tmp_path / f"{name}.tre"
+        tr.write(path=str(tf), schema="newick", suppress_rooting=True)
+        seg_tree_files[name] = str(tf)
+        sf = tmp_path / f"{name}.fa"
+        sf.write_text("".join(f">{tx}\n{seg_seq_content[name]}\n" for tx in "ABCDEF"))
+        seg_seq_files[name] = str(sf)
+
+    # Strong per-segment phylogenetic likelihoods so multiple distinct topologies
+    # persist across all 3 EM iterations, exercising non-trivial multi-event EM updates.
+    seg_topo_scores = {
+        "seg0": {k_ref: -10.0, k_reassort: -40.0, k_other: -45.0},
+        "seg1": {k_ref: -42.0, k_reassort: -10.5, k_other: -48.0},
+        "seg2": {k_ref: -41.0, k_reassort: -43.0, k_other: -11.0},
+        "seg3": {k_ref: -42.0, k_reassort: -10.2, k_other: -48.0},
+    }
+
+    def _seg_name_from_seq(seq_file):
+        first = str(next(SeqIO.parse(seq_file, "fasta")).seq)
+        for name, seq in seg_seq_content.items():
+            if first == seq:
+                return name
+        raise AssertionError(f"Unknown seq file: {seq_file}")
+
+    class _DetRAxML:
+        model = "GTR"
+        precision = 6
+
+        def get_site_likelihoods_batch(self, trees, seq_file, **_kw):
+            name = _seg_name_from_seq(seq_file)
+            n_sites = len(seg_seq_content[name])
+            return [
+                np.full(n_sites, seg_topo_scores[name].get(_rooted_topology_key(tr), -30.0) / n_sites)
+                for tr in trees
+            ]
+
+        def get_tree_likelihoods_batch(self, trees, seq_file, **_kw):
+            name = _seg_name_from_seq(seq_file)
+            return [
+                seg_topo_scores[name].get(_rooted_topology_key(tr), -30.0)
+                for tr in trees
+            ]
+
+    class _DetReconciler:
+        beam_mode = "pareto"
+        prior_gamma = 0.05
+        lower_bound_ratio = 0.1
+        beam_width = 16
+        min_alt_logl_gain = 0.0
+        max_search_nodes = 1000
+        canonicalize = True
+        deduplicate = True
+        tree_units = "dated"
+        clock_rate = None
+        independent_segments = True
+
+        def __call__(self, ref_t, local_t, maf, seq_file, start, end):
+            name = _seg_name_from_seq(seq_file)
+            k_loc = _rooted_topology_key(local_t)
+            return [
+                ReconciledTree(
+                    tree=TreeOps.clone_tree(local_t),
+                    like=seg_topo_scores[name][k_loc],
+                    source="Reconciled",
+                    alt_steps=0 if k_loc == k_ref else max(1, len(maf) - 1),
+                )
+            ]
+
+    def _run_pipeline(order):
+        rec = _DetReconciler()
+        raxml = _DetRAxML()
+        builder = ARGBuilder(
+            rec,
+            raxml,
+            max_sample_size=6,
+            independent_segments=True,
+            tree_units="dated",
+            seed=12345,
+            temp_dir=str(tmp_path),
+        )
+        t_files = [seg_tree_files[n] for n in order]
+        s_files = [seg_seq_files[n] for n in order]
+
+        basic_path = builder.reconstruct_ARG(
+            t_files, s_files, TreeOps.clone_tree(t_ref), rec_rate=0.1, boundary_mode=True
+        )
+        basic_by_name = {n: _rooted_topology_key(tr) for n, tr in zip(order, basic_path)}
+
+        seg_lens = [len(seg_seq_content[n]) for n in order]
+        boundaries = list(np.cumsum(seg_lens)[:-1])
+        bscar = BoundarySCAR(
+            rec_rate=0.1,
+            M=[[0]],
+            Ne=1.0,
+            genome_length=int(sum(seg_lens)),
+            boundary_positions=boundaries,
+            bounds=(0.0, 5.0),
+        )
+        ts, rate_est, _n_recomb, _rec_path, diag = builder.run_EM(
+            t_files,
+            s_files,
+            TreeOps.clone_tree(t_ref),
+            bscar,
+            iters=3,
+            return_tree_path=True,
+            return_diagnostics=True,
+        )
+        assert ts is not None
+        assert diag["estimate_source"] == "segment_set_moment"
+        clean_by_name = {
+            n: (_rooted_topology_key(tr), round(float(tr.length()), 12))
+            for n, tr in zip(order, builder.last_clean_tree_path)
+        }
+        clust = cluster_reassortment_events(builder.last_clean_tree_path, segment_names=order)
+        genome_exp = BoundarySCAR.compute_genome_exposure_from_trees(builder.last_clean_tree_path)
+        return {
+            "basic": basic_by_name,
+            "clean": clean_by_name,
+            "rate_est": rate_est,
+            "ss_count": clust["segment_set_event_count"],
+            "genome_exp": genome_exp,
+        }
+
+    res_fwd = _run_pipeline(["seg0", "seg1", "seg2", "seg3"])
+    res_rev = _run_pipeline(["seg3", "seg2", "seg1", "seg0"])
+    res_perm = _run_pipeline(["seg2", "seg0", "seg3", "seg1"])
+
+    assert res_fwd == res_rev == res_perm
+    assert res_fwd["ss_count"] >= 1
+    assert res_fwd["rate_est"] > 0.0

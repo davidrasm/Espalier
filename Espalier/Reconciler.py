@@ -1261,15 +1261,22 @@ def reconcile_linked_heights(
     tree_path,
     min_branch_length=None,
     tree_units=TREE_UNITS_SUBSTITUTIONS,
+    link_all_segments=False,
 ):
     """
-        Reconcile node heights for equivalent clades across adjacent trees in ``tree_path``.
+        Reconcile node heights for equivalent clades across trees in ``tree_path``.
 
         Processes linked clade chains in globally bottom-up clade-size order so every
         descendant clade in every tree is finalized before any ancestor clade. Because
         descendant clades strictly contain fewer leaves than ancestors, this guarantees
         strict ``parent.age >= child.age + min_branch_length`` across all trees with
         zero negative branch lengths and no locked-parent inversions.
+
+        When ``link_all_segments=False`` (default, recombination mode), only contiguous
+        adjacent trees sharing a clade are linked along the linear genome.
+        When ``link_all_segments=True`` (reassortment mode), equivalent clades are linked
+        across ALL segments regardless of segment ordering, making reconciled node heights
+        and total branch lengths bit-for-bit invariant to segment permutation.
 
         Parameters:
             tree_path (TreeList or list(dendropy.Tree)): local trees along the genome
@@ -1280,6 +1287,7 @@ def reconcile_linked_heights(
                 from the trees' branch-length scale so substitution-unit trees are not
                 inflated by the legacy 0.01 floor.
             tree_units (str): 'substitutions'/'divergence' or 'dated'/'time'/'generations'.
+            link_all_segments (bool): link equivalent clades across all segments (default False).
     """
 
     if not tree_path:
@@ -1327,39 +1335,61 @@ def reconcile_linked_heights(
         tree.encode_bipartitions(suppress_unifurcations=False)
         bipartition_maps.append(tree.split_bitmask_edge_map)
 
-    # Identify all contiguous chains of equivalent internal clades across adjacent trees.
-    visited = set()
-    chains = []
-    for tree_idx, tree in enumerate(tree_path):
-        for post_order_idx, node in enumerate(tree.postorder_internal_node_iter()):
-            node_key = (tree_idx, node)
-            if node_key in visited:
-                continue
-            bitmask = node.edge.split_bitmask
-            clade_size = sum(1 for _ in node.leaf_iter())
-            linked_nodes = [(tree_idx, node)]
-            visited.add(node_key)
-            for next_idx in range(tree_idx + 1, path_length):
-                next_edge = bipartition_maps[next_idx].get(bitmask, None)
-                if next_edge is None or next_edge.head_node is None:
-                    break
-                next_node = next_edge.head_node
-                if next_node.is_leaf():
-                    break
-                next_key = (next_idx, next_node)
-                if next_key in visited:
-                    break
-                linked_nodes.append((next_idx, next_node))
-                visited.add(next_key)
-            chains.append((clade_size, post_order_idx, tree_idx, linked_nodes))
+    if link_all_segments:
+        # Group equivalent internal clades across ALL segments regardless of segment
+        # order, sorted strictly bottom-up by (clade_size, canonical_leaf_labels).
+        clade_groups = {}
+        for tree_idx, tree in enumerate(tree_path):
+            node_labels = {}
+            for node in tree.postorder_node_iter():
+                if node.is_leaf():
+                    lbl = str(node.taxon.label) if node.taxon is not None else ""
+                    node_labels[node] = (lbl,)
+                else:
+                    clade_key = tuple(
+                        sorted(lbl for ch in node.child_node_iter() for lbl in node_labels[ch])
+                    )
+                    node_labels[node] = clade_key
+                    clade_groups.setdefault(clade_key, []).append((tree_idx, node))
+        chains = [
+            (len(clade_key), clade_key, 0, linked_nodes)
+            for clade_key, linked_nodes in clade_groups.items()
+        ]
+        chains.sort(key=lambda item: (item[0], item[1]))
+    else:
+        # Identify all contiguous chains of equivalent internal clades across adjacent trees.
+        visited = set()
+        chains = []
+        for tree_idx, tree in enumerate(tree_path):
+            for post_order_idx, node in enumerate(tree.postorder_internal_node_iter()):
+                node_key = (tree_idx, node)
+                if node_key in visited:
+                    continue
+                bitmask = node.edge.split_bitmask
+                clade_size = sum(1 for _ in node.leaf_iter())
+                linked_nodes = [(tree_idx, node)]
+                visited.add(node_key)
+                for next_idx in range(tree_idx + 1, path_length):
+                    next_edge = bipartition_maps[next_idx].get(bitmask, None)
+                    if next_edge is None or next_edge.head_node is None:
+                        break
+                    next_node = next_edge.head_node
+                    if next_node.is_leaf():
+                        break
+                    next_key = (next_idx, next_node)
+                    if next_key in visited:
+                        break
+                    linked_nodes.append((next_idx, next_node))
+                    visited.add(next_key)
+                chains.append((clade_size, post_order_idx, tree_idx, linked_nodes))
 
-    # Process chains strictly bottom-up by clade size (smallest clades first).
-    # For any chain, every proper descendant clade in every tree has strictly
-    # smaller clade_size and already holds its finalized node.age.
-    chains.sort(key=lambda item: (item[0], item[1], item[2]))
+        # Process chains strictly bottom-up by clade size (smallest clades first).
+        # For any chain, every proper descendant clade in every tree has strictly
+        # smaller clade_size and already holds its finalized node.age.
+        chains.sort(key=lambda item: (item[0], item[1], item[2]))
 
-    for _clade_size, _post_idx, _start_idx, linked_nodes in chains:
-        initial_heights = [float(nd.age) for _, nd in linked_nodes]
+    for _clade_size, _order_key, _start_idx, linked_nodes in chains:
+        initial_heights = sorted(float(nd.age) for _, nd in linked_nodes)
         max_child_age = max(
             float(child.age)
             for _, nd in linked_nodes

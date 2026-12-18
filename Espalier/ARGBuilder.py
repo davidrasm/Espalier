@@ -105,6 +105,7 @@ class ARGBuilder(object):
         self.ml_ref_trees = None
         self.last_clean_tree_path = None
         self._trellis_cache = None
+        self._boundary_topo_rspr_cache = {}
 
     def _trellis_cache_key(self, local_tree_files, seq_files, ref, boundary_mode=False):
         try:
@@ -188,6 +189,7 @@ class ARGBuilder(object):
             )
             like_array = [list(row) for row in self._trellis_cache["like_array"]]
             rSPR_array = self._trellis_cache["rSPR_array"]
+            self._boundary_topo_rspr_cache = self._trellis_cache.get("topo_rspr_cache", {})
             return tree_trellis, sources_array, like_array, rSPR_array
 
         ref_work = _resolve_polytomies_clone(ref)
@@ -211,6 +213,18 @@ class ARGBuilder(object):
         else:
             like_array = self._get_like_array(seq_files, tree_trellis)
         rSPR_array = _get_rSPR_array(tree_trellis)
+        topo_rspr_cache = {}
+        if MAF.get_spr_dist is _ORIG_GET_SPR_DIST and _get_rSPR_array is _ORIG_GET_RSPR_ARRAY:
+            for loc in range(1, n_segments):
+                prev_keys = [_rooted_topology_key(tr) for tr in tree_trellis[loc - 1]]
+                curr_keys = [_rooted_topology_key(tr) for tr in tree_trellis[loc]]
+                mat = rSPR_array[loc]
+                for idx_i, ki in enumerate(prev_keys):
+                    for idx_j, kj in enumerate(curr_keys):
+                        if ki != kj:
+                            pkey = (ki, kj) if ki <= kj else (kj, ki)
+                            topo_rspr_cache[pkey] = float(mat[idx_i][idx_j])
+        self._boundary_topo_rspr_cache = topo_rspr_cache
 
         if cache_key is not None:
             cached_trellis, cached_sources = self._clone_trellis(tree_trellis, sources_array)
@@ -226,9 +240,300 @@ class ARGBuilder(object):
                 "ml_ref_trees": cached_ml_refs,
                 "like_array": [list(row) for row in like_array],
                 "rSPR_array": rSPR_array,
+                "topo_rspr_cache": topo_rspr_cache,
             }
 
         return tree_trellis, sources_array, like_array, rSPR_array
+
+    def _select_boundary_tree_path(
+        self, tree_trellis, like_array, rec_rate, topo_rspr_cache=None
+    ):
+        """Order-invariant symmetric all-pairs tree-path selector for boundary_mode=True.
+
+        Maximizes:
+            sum_k log L_k(T_k) + (2 / K) * sum_{i < j} log P_trans(T_i, T_j; r)
+
+        Total transition edge weight is (2 / K) * K * (K - 1) / 2 = K - 1 (matching
+        the 1D Viterbi chain and exact for K = 2) while being 100% invariant to
+        segment permutation. Segments and candidate ties are ordered strictly by
+        canonical content signatures, never segment index or filename.
+        """
+        n_segments = len(tree_trellis)
+        if n_segments == 0:
+            return [], []
+
+        topo_keys = [
+            [_rooted_topology_key(tr) for tr in tree_trellis[s]]
+            for s in range(n_segments)
+        ]
+        state_digests = [
+            [_tree_state_digest(tr) for tr in tree_trellis[s]]
+            for s in range(n_segments)
+        ]
+        tree_lengths = [
+            [float(tr.length()) for tr in tree_trellis[s]]
+            for s in range(n_segments)
+        ]
+        tree_n_taxa = [
+            [len(tr) for tr in tree_trellis[s]]
+            for s in range(n_segments)
+        ]
+        likes = [
+            [float(val) for val in like_array[s]]
+            for s in range(n_segments)
+        ]
+
+        canon_cands = [
+            sorted(
+                range(len(tree_trellis[s])),
+                key=lambda c: (likes[s][c], topo_keys[s][c], state_digests[s][c]),
+                reverse=True,
+            )
+            for s in range(n_segments)
+        ]
+
+        if n_segments == 1:
+            best_c = canon_cands[0][0]
+            return [tree_trellis[0][best_c]], [best_c]
+
+        # Canonical content-derived segment order (independent of input list order).
+        seg_signatures = [
+            tuple(
+                sorted(
+                    (topo_keys[s][c], likes[s][c], state_digests[s][c])
+                    for c in range(len(tree_trellis[s]))
+                )
+            )
+            for s in range(n_segments)
+        ]
+        canon_segs = sorted(range(n_segments), key=lambda s: seg_signatures[s])
+
+        use_topo_cache = MAF.get_spr_dist is _ORIG_GET_SPR_DIST
+        if topo_rspr_cache is None:
+            topo_rspr_cache = {}
+        pair_log_cache = {}
+
+        def _pair_log(s1, c1, s2, c2):
+            if s1 == s2:
+                return 0.0
+            k1, k2 = topo_keys[s1][c1], topo_keys[s2][c2]
+            l1, l2 = tree_lengths[s1][c1], tree_lengths[s2][c2]
+            n1, n2 = tree_n_taxa[s1][c1], tree_n_taxa[s2][c2]
+            id1 = (k1, l1, n1)
+            id2 = (k2, l2, n2)
+            ckey = (id1, id2) if id1 <= id2 else (id2, id1)
+            cached_val = pair_log_cache.get(ckey)
+            if cached_val is not None:
+                return cached_val
+            if k1 == k2:
+                dist = 0.0
+            elif use_topo_cache:
+                dist = _symmetric_spr_dist(
+                    tree_trellis[s1][c1],
+                    tree_trellis[s2][c2],
+                    ki=k1,
+                    kj=k2,
+                    topo_cache=topo_rspr_cache,
+                )
+            else:
+                first_t, second_t = (
+                    (tree_trellis[s1][c1], tree_trellis[s2][c2])
+                    if k1 <= k2
+                    else (tree_trellis[s2][c2], tree_trellis[s1][c1])
+                )
+                dist = min(
+                    float(MAF.get_spr_dist(first_t, second_t)),
+                    float(MAF.get_spr_dist(second_t, first_t)),
+                )
+            val = _boundary_pair_log_trans_from_stats(l1, l2, n1, n2, dist, rec_rate)
+            pair_log_cache[ckey] = val
+            return val
+
+        # Exact global optimum for K == 2 (pair_weight == 1.0, exact match to 1D Viterbi).
+        if n_segments == 2:
+            s0, s1 = canon_segs[0], canon_segs[1]
+            best_score = None
+            best_tie = None
+            best_pair = (canon_cands[s0][0], canon_cands[s1][0])
+            for c0 in canon_cands[s0]:
+                l0 = likes[s0][c0]
+                for c1 in canon_cands[s1]:
+                    sc = l0 + likes[s1][c1] + _pair_log(s0, c0, s1, c1)
+                    tk = (
+                        topo_keys[s0][c0],
+                        state_digests[s0][c0],
+                        topo_keys[s1][c1],
+                        state_digests[s1][c1],
+                    )
+                    if (
+                        best_score is None
+                        or sc > best_score + 1e-12
+                        or (abs(sc - best_score) <= 1e-12 and tk > best_tie)
+                    ):
+                        best_score = sc
+                        best_tie = tk
+                        best_pair = (c0, c1)
+            opt = [0, 0]
+            opt[s0], opt[s1] = best_pair
+            return [tree_trellis[s][opt[s]] for s in range(n_segments)], opt
+
+        pair_weight = 2.0 / float(n_segments)
+
+        def _objective(assign):
+            like_sum = math.fsum(likes[s][assign[s]] for s in canon_segs)
+            trans_terms = []
+            for idx_i in range(n_segments):
+                si = canon_segs[idx_i]
+                ci = assign[si]
+                for idx_j in range(idx_i + 1, n_segments):
+                    sj = canon_segs[idx_j]
+                    cj = assign[sj]
+                    trans_terms.append(_pair_log(si, ci, sj, cj))
+            return like_sum + pair_weight * math.fsum(trans_terms)
+
+        def _tie_key(assign):
+            return tuple(
+                (topo_keys[s][assign[s]], state_digests[s][assign[s]])
+                for s in canon_segs
+            )
+
+        # Build deterministic order-invariant initializations:
+        # 1) independent per-segment argmax likelihood
+        # 2) best single shared topology across all segments (e.g. Consensus / full-genome pool)
+        # 3) best majority-coverage shared topology
+        # 4) Consensus topology (last entry appended to every trellis column)
+        best_by_topo = []
+        topo_coverage = {}
+        for s in range(n_segments):
+            seg_map = {}
+            for c in canon_cands[s]:
+                tk = topo_keys[s][c]
+                if tk not in seg_map:
+                    seg_map[tk] = c
+            best_by_topo.append(seg_map)
+            for tk in seg_map:
+                topo_coverage[tk] = topo_coverage.get(tk, 0) + 1
+
+        argmax_start = [canon_cands[s][0] for s in range(n_segments)]
+        raw_starts = [argmax_start]
+
+        # All-segment shared topologies (zero rSPR calls to score!).
+        full_topos = sorted(tk for tk, cnt in topo_coverage.items() if cnt == n_segments)
+        best_full_start = None
+        best_full_obj = None
+        best_full_tie = None
+        for tk in full_topos:
+            cand_assign = [best_by_topo[s][tk] for s in range(n_segments)]
+            obj = _objective(cand_assign)
+            ctie = _tie_key(cand_assign)
+            if (
+                best_full_obj is None
+                or obj > best_full_obj + 1e-12
+                or (abs(obj - best_full_obj) <= 1e-12 and ctie > best_full_tie)
+            ):
+                best_full_obj = obj
+                best_full_tie = ctie
+                best_full_start = cand_assign
+        if best_full_start is not None:
+            raw_starts.append(best_full_start)
+
+        # Consensus start (explicitly include if distinct from best_full_start).
+        cons_start = [len(tree_trellis[s]) - 1 for s in range(n_segments)]
+        if len({topo_keys[s][cons_start[s]] for s in range(n_segments)}) == 1:
+            raw_starts.append(cons_start)
+
+        # Top partial/majority-coverage shared topology start (covers dominant backbone).
+        min_cov = max(2, n_segments // 2)
+        partial_topos = sorted(
+            tk for tk, cnt in topo_coverage.items() if min_cov <= cnt < n_segments
+        )
+        best_partial_start = None
+        best_partial_obj = None
+        best_partial_tie = None
+        for tk in partial_topos:
+            cand_assign = [
+                best_by_topo[s][tk] if tk in best_by_topo[s] else canon_cands[s][0]
+                for s in range(n_segments)
+            ]
+            obj = _objective(cand_assign)
+            ctie = _tie_key(cand_assign)
+            if (
+                best_partial_obj is None
+                or obj > best_partial_obj + 1e-12
+                or (abs(obj - best_partial_obj) <= 1e-12 and ctie > best_partial_tie)
+            ):
+                best_partial_obj = obj
+                best_partial_tie = ctie
+                best_partial_start = cand_assign
+        if best_partial_start is not None:
+            raw_starts.append(best_partial_start)
+
+        # Deduplicate starts while preserving deterministic order.
+        starts = []
+        seen_starts = set()
+        for st in raw_starts:
+            st_key = _tie_key(st)
+            if st_key not in seen_starts:
+                seen_starts.add(st_key)
+                starts.append(st)
+
+        best_global_obj = None
+        best_global_tie = None
+        best_global_assign = argmax_start
+
+        for start in starts:
+            cur = list(start)
+            for _sweep in range(50):
+                changed = False
+                for s in canon_segs:
+                    cur_c = cur[s]
+                    cur_tie = (likes[s][cur_c], topo_keys[s][cur_c], state_digests[s][cur_c])
+                    best_c = cur_c
+                    best_sc = None
+                    best_ctie = None
+                    cur_sc = None
+                    for c in canon_cands[s]:
+                        trans_sum = math.fsum(
+                            _pair_log(s, c, j, cur[j])
+                            for j in canon_segs
+                            if j != s
+                        )
+                        sc = likes[s][c] + pair_weight * trans_sum
+                        ctie = (likes[s][c], topo_keys[s][c], state_digests[s][c])
+                        if c == cur_c:
+                            cur_sc = sc
+                        if (
+                            best_sc is None
+                            or sc > best_sc + 1e-12
+                            or (abs(sc - best_sc) <= 1e-12 and ctie > best_ctie)
+                        ):
+                            best_sc = sc
+                            best_ctie = ctie
+                            best_c = c
+                    if best_c != cur_c and (
+                        best_sc > cur_sc + 1e-12
+                        or (abs(best_sc - cur_sc) <= 1e-12 and best_ctie > cur_tie)
+                    ):
+                        cur[s] = best_c
+                        changed = True
+                if not changed:
+                    break
+
+            obj = _objective(cur)
+            tk = _tie_key(cur)
+            if (
+                best_global_obj is None
+                or obj > best_global_obj + 1e-12
+                or (abs(obj - best_global_obj) <= 1e-12 and tk > best_global_tie)
+            ):
+                best_global_obj = obj
+                best_global_tie = tk
+                best_global_assign = cur
+
+        return (
+            [tree_trellis[s][best_global_assign[s]] for s in range(n_segments)],
+            best_global_assign,
+        )
 
     def reconstruct_ARG(self, local_tree_files, seq_files, ref, rec_rate, **kwargs):
         """
@@ -270,31 +575,48 @@ class ARGBuilder(object):
             )
         n_segments = len(self.segments)
 
-        # Get recombination transition probs between trees based on SPR distances
-        use_log_trans = (
-            type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS
+        # Select optimal tree path: order-invariant all-pairs selector for reassortment
+        # (boundary_mode=True), exact 1D chain Viterbi for recombination (boundary_mode=False).
+        use_symmetric_selector = (
+            boundary_mode
+            and _is_unpatched_method(
+                self, "_get_recomb_trans_probs", _ORIG_GET_RECOMB_TRANS_PROBS
+            )
             and viterbi is _ORIG_VITERBI
+            and _get_rSPR_array is _ORIG_GET_RSPR_ARRAY
         )
-        if use_log_trans:
-            trans_probs = self._get_recomb_trans_probs(
+        if use_symmetric_selector:
+            tree_path, opt = self._select_boundary_tree_path(
                 tree_trellis,
+                like_array,
                 rec_rate,
-                rSPR_array=rSPR_array,
-                boundary_mode=boundary_mode,
-                return_log=True,
+                topo_rspr_cache=self._boundary_topo_rspr_cache,
             )
-            tree_path, opt = viterbi(tree_trellis, trans_probs, like_array, log_trans=True)
-        elif type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS:
-            trans_probs = self._get_recomb_trans_probs(
-                tree_trellis,
-                rec_rate,
-                rSPR_array=rSPR_array,
-                boundary_mode=boundary_mode,
-            )
-            tree_path, opt = viterbi(tree_trellis, trans_probs, like_array)
         else:
-            trans_probs = self._get_recomb_trans_probs(tree_trellis, rec_rate)
-            tree_path, opt = viterbi(tree_trellis, trans_probs, like_array)
+            use_log_trans = (
+                type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS
+                and viterbi is _ORIG_VITERBI
+            )
+            if use_log_trans:
+                trans_probs = self._get_recomb_trans_probs(
+                    tree_trellis,
+                    rec_rate,
+                    rSPR_array=rSPR_array,
+                    boundary_mode=boundary_mode,
+                    return_log=True,
+                )
+                tree_path, opt = viterbi(tree_trellis, trans_probs, like_array, log_trans=True)
+            elif type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS:
+                trans_probs = self._get_recomb_trans_probs(
+                    tree_trellis,
+                    rec_rate,
+                    rSPR_array=rSPR_array,
+                    boundary_mode=boundary_mode,
+                )
+                tree_path, opt = viterbi(tree_trellis, trans_probs, like_array)
+            else:
+                trans_probs = self._get_recomb_trans_probs(tree_trellis, rec_rate)
+                tree_path, opt = viterbi(tree_trellis, trans_probs, like_array)
 
         # Clone selected path to keep trellis pristine
         tree_path = [TreeOps.clone_tree(tr) for tr in tree_path]
@@ -352,6 +674,8 @@ class ARGBuilder(object):
         last_tree_path = None
         rate_estimate_source = "unestimated"
         rate_estimate_status = None
+        last_scar_mle_rate = None
+        last_scar_mle_status = None
         ts_conversion_failures_total = 0
         used_last_successful_ts = False
 
@@ -394,34 +718,50 @@ class ARGBuilder(object):
 
                 try:
                     logging.info("Expectation step: Sampling new tree path")
-                    use_log_trans = (
-                        type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS
+                    use_symmetric_selector = (
+                        boundary_mode
+                        and _is_unpatched_method(
+                            self, "_get_recomb_trans_probs", _ORIG_GET_RECOMB_TRANS_PROBS
+                        )
                         and viterbi is _ORIG_VITERBI
+                        and _get_rSPR_array is _ORIG_GET_RSPR_ARRAY
                     )
-                    if use_log_trans:
-                        trans_probs = self._get_recomb_trans_probs(
+                    if use_symmetric_selector:
+                        selected_path, opt = self._select_boundary_tree_path(
                             tree_trellis,
+                            like_array,
                             trans_rate,
-                            rSPR_array=rSPR_array,
-                            boundary_mode=boundary_mode,
-                            return_log=True,
+                            topo_rspr_cache=self._boundary_topo_rspr_cache,
                         )
-                        selected_path, opt = viterbi(
-                            tree_trellis, trans_probs, like_array, log_trans=True
-                        )
-                    elif type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS:
-                        trans_probs = self._get_recomb_trans_probs(
-                            tree_trellis,
-                            trans_rate,
-                            rSPR_array=rSPR_array,
-                            boundary_mode=boundary_mode,
-                        )
-                        selected_path, opt = viterbi(tree_trellis, trans_probs, like_array)
                     else:
-                        trans_probs = self._get_recomb_trans_probs(
-                            tree_trellis, trans_rate, rSPR_array=rSPR_array
+                        use_log_trans = (
+                            type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS
+                            and viterbi is _ORIG_VITERBI
                         )
-                        selected_path, opt = viterbi(tree_trellis, trans_probs, like_array)
+                        if use_log_trans:
+                            trans_probs = self._get_recomb_trans_probs(
+                                tree_trellis,
+                                trans_rate,
+                                rSPR_array=rSPR_array,
+                                boundary_mode=boundary_mode,
+                                return_log=True,
+                            )
+                            selected_path, opt = viterbi(
+                                tree_trellis, trans_probs, like_array, log_trans=True
+                            )
+                        elif type(self)._get_recomb_trans_probs is _ORIG_GET_RECOMB_TRANS_PROBS:
+                            trans_probs = self._get_recomb_trans_probs(
+                                tree_trellis,
+                                trans_rate,
+                                rSPR_array=rSPR_array,
+                                boundary_mode=boundary_mode,
+                            )
+                            selected_path, opt = viterbi(tree_trellis, trans_probs, like_array)
+                        else:
+                            trans_probs = self._get_recomb_trans_probs(
+                                tree_trellis, trans_rate, rSPR_array=rSPR_array
+                            )
+                            selected_path, opt = viterbi(tree_trellis, trans_probs, like_array)
 
                     # Always clone selected trees so EM mutations never corrupt tree_trellis.
                     tree_path = [TreeOps.clone_tree(tr) for tr in selected_path]
@@ -432,7 +772,9 @@ class ARGBuilder(object):
                     logging.info("Reconciling linked heights")
                     if Reconciler.reconcile_linked_heights is _ORIG_RECONCILE_LINKED_HEIGHTS:
                         tree_path = Reconciler.reconcile_linked_heights(
-                            tree_path, tree_units=tree_units
+                            tree_path,
+                            tree_units=tree_units,
+                            link_all_segments=boundary_mode,
                         )
                     else:
                         tree_path = Reconciler.reconcile_linked_heights(tree_path)
@@ -440,7 +782,10 @@ class ARGBuilder(object):
                     # Jitter internal node times so no two coalescent events occur simultaneously
                     if _jitter_coal_times is _ORIG_JITTER_COAL_TIMES:
                         tree_path = _jitter_coal_times(
-                            tree_path, displace_dt=None, tree_units=tree_units
+                            tree_path,
+                            displace_dt=None,
+                            tree_units=tree_units,
+                            link_all_segments=boundary_mode,
                         )
                     else:
                         tree_path = _jitter_coal_times(tree_path, displace_dt=0.0001)
@@ -475,10 +820,66 @@ class ARGBuilder(object):
                     inferred_recomb_events = recomb_summary["n_events"]
 
                     logging.info("Maximization step: Optimizing model params")
-                    rec_rate = coal_model.opt_MLE(ts)
-                    rec_rate_samples.append(rec_rate)
+                    mle_rate = coal_model.opt_MLE(ts)
+                    last_scar_mle_rate = mle_rate
+                    last_scar_mle_status = getattr(coal_model, "last_rate_estimate_status", "interior")
+                    rec_rate = mle_rate
                     rate_estimate_source = "opt_mle"
-                    rate_estimate_status = getattr(coal_model, "last_rate_estimate_status", "interior")
+                    rate_estimate_status = last_scar_mle_status
+
+                    # In reassortment (boundary_mode=True), drive EM rate updates from the
+                    # order-invariant segment-set event count and whole-genome exposure so
+                    # iterations 2..N remain 100% invariant to arbitrary segment ordering.
+                    if (
+                        boundary_mode
+                        and self.last_clean_tree_path
+                        and hasattr(coal_model, "compute_genome_exposure_from_trees")
+                        and hasattr(coal_model, "estimate_genome_rate_from_event_count")
+                    ):
+                        from Espalier.ReassortmentEvents import cluster_reassortment_events
+
+                        clean_path = self.last_clean_tree_path
+                        n_segs = len(clean_path)
+                        n_bnd = max(
+                            1, int(getattr(coal_model, "n_boundaries", 0) or max(1, n_segs - 1))
+                        )
+                        obs_factor = (1.0 - 2.0 ** (1 - n_segs)) if n_segs >= 2 else 0.0
+                        genome_exp = float(
+                            coal_model.compute_genome_exposure_from_trees(
+                                clean_path, n_segments=n_segs
+                            )
+                        )
+                        if np.isfinite(genome_exp) and genome_exp > 0.0 and obs_factor > 0.0:
+                            cluster_summary = cluster_reassortment_events(clean_path)
+                            event_count = int(cluster_summary.get("segment_set_event_count", 0))
+                            mean_len = genome_exp / obs_factor
+                            per_bnd_exp = mean_len * float(n_bnd)
+                            lower, upper = float(coal_model.bounds[0]), float(coal_model.bounds[1])
+                            genome_rate, _ = coal_model.estimate_genome_rate_from_event_count(
+                                event_count,
+                                genome_exp,
+                                bounds=(lower * float(n_bnd), upper * float(n_bnd)),
+                                n_segments=n_segs,
+                            )
+                            if genome_rate is not None:
+                                rec_rate = float(
+                                    np.clip(float(event_count) / per_bnd_exp, lower, upper)
+                                )
+                                rate_estimate_source = "segment_set_moment"
+                                lower_tol = max(1e-12, abs(lower) * 1e-12)
+                                upper_tol = (
+                                    max(1e-12, abs(upper) * 1e-12)
+                                    if np.isfinite(upper)
+                                    else 0.0
+                                )
+                                if np.isfinite(lower) and rec_rate <= lower + lower_tol:
+                                    rate_estimate_status = "hit_lower_bound"
+                                elif np.isfinite(upper) and rec_rate >= upper - upper_tol:
+                                    rate_estimate_status = "hit_upper_bound"
+                                else:
+                                    rate_estimate_status = "interior"
+
+                    rec_rate_samples.append(rec_rate)
                     logging.info("Recombination rate estimate: %s", f'{rec_rate:.6f}')
 
                 except Exception as e:
@@ -533,6 +934,9 @@ class ARGBuilder(object):
             "ts_converter": ts_converter_name,
             "tree_units": tree_units,
         }
+        if boundary_mode and rate_estimate_source == "segment_set_moment":
+            diagnostics["scar_mle_rate"] = last_scar_mle_rate
+            diagnostics["scar_mle_status"] = last_scar_mle_status
         if ts is not None:
             recomb_summary = summarize_recombination_events(ts)
             diagnostics["structural_recombination_events"] = recomb_summary["n_events"]
@@ -1252,6 +1656,17 @@ _ORIG_GET_RECOMB_TRANS_PROBS = ARGBuilder._get_recomb_trans_probs
 _ORIG_GET_SPR_DIST = MAF.get_spr_dist
 
 
+def _boundary_pair_log_trans_from_stats(
+    length_i, length_j, n_taxa_i, n_taxa_j, rSPR, rec_rate
+):
+    """Symmetric boundary-mode log transition probability from tree lengths, taxon counts, and rSPR."""
+    tree_length = max(0.5 * (float(length_i) + float(length_j)), 1e-12)
+    n_edges = float(max(1, int(n_taxa_i) + int(n_taxa_j) - 3))
+    lambda_rec = max(float(rec_rate) * tree_length / n_edges, 1e-12)
+    p_spr = min(max(lambda_rec / (1.0 + 2.0 * lambda_rec), 1e-300), 1.0 - 1e-15)
+    return math.log1p(-p_spr) + float(rSPR) * math.log(p_spr)
+
+
 def _rooted_topology_key(tree):
     """Canonical rooted topology key invariant to branch lengths and sibling order."""
     keys = {}
@@ -1264,10 +1679,35 @@ def _rooted_topology_key(tree):
     return keys.get(tree.seed_node, "")
 
 
+def _symmetric_spr_dist(tree_i, tree_j, ki=None, kj=None, topo_cache=None):
+    """Return symmetric rSPR upper bound min(d(i, j), d(j, i)), cached by unordered topology pair."""
+    if ki is None:
+        ki = _rooted_topology_key(tree_i)
+    if kj is None:
+        kj = _rooted_topology_key(tree_j)
+    if ki == kj:
+        return 0.0
+    pair_key = (ki, kj) if ki <= kj else (kj, ki)
+    if topo_cache is not None:
+        cached = topo_cache.get(pair_key)
+        if cached is not None:
+            return cached
+    first_t, second_t = (tree_i, tree_j) if ki <= kj else (tree_j, tree_i)
+    d1 = float(MAF.get_spr_dist(first_t, second_t))
+    if d1 <= 1.0:
+        dist = d1
+    else:
+        d2 = float(MAF.get_spr_dist(second_t, first_t))
+        dist = min(d1, d2)
+    if topo_cache is not None:
+        topo_cache[pair_key] = dist
+    return dist
+
+
 def _get_rSPR_array(tree_trellis):
     """
         Compute rooted subtree-prune-regraft distance between all pairs of adjacent local trees in tree_trellis.
-        Deduplicates identical rooted topology pairs when using the default MAF.get_spr_dist.
+        Uses symmetric min(d(i, j), d(j, i)) cached by unordered topology pair when using the default MAF.get_spr_dist.
     """
 
     rSPR_array = [None]
@@ -1285,15 +1725,9 @@ def _get_rSPR_array(tree_trellis):
                 ki = prev_keys[i]
                 for j, tree_j in enumerate(trees):
                     kj = curr_keys[j]
-                    if ki == kj:
-                        rSPRs[i][j] = 0.0
-                        continue
-                    pair_key = (ki, kj)
-                    cached = topo_cache.get(pair_key)
-                    if cached is None:
-                        cached = float(MAF.get_spr_dist(tree_i, tree_j))
-                        topo_cache[pair_key] = cached
-                    rSPRs[i][j] = cached
+                    rSPRs[i][j] = _symmetric_spr_dist(
+                        tree_i, tree_j, ki=ki, kj=kj, topo_cache=topo_cache
+                    )
         else:
             for i, tree_i in enumerate(prev_trees):
                 for j, tree_j in enumerate(trees):
@@ -1306,11 +1740,20 @@ def _get_rSPR_array(tree_trellis):
 _ORIG_GET_RSPR_ARRAY = _get_rSPR_array
 
 
-def _jitter_coal_times(tree_path, displace_dt=None, tree_units=TREE_UNITS_SUBSTITUTIONS):
+def _jitter_coal_times(
+    tree_path,
+    displace_dt=None,
+    tree_units=TREE_UNITS_SUBSTITUTIONS,
+    link_all_segments=False,
+):
     """
         Jitter internal node heights (coalescent times) in the same tree that occur at the
         exact same time while preserving strict parent.age > child.age chronology and
-        keeping equivalent linked clades synchronized across adjacent trees.
+        keeping equivalent linked clades synchronized across trees.
+
+        When ``link_all_segments=True`` (reassortment mode), equivalent clades at equal base
+        age are grouped across ALL segments and processed in canonical leaf-label order so
+        jittered heights are bit-for-bit invariant to segment permutation.
     """
 
     if not tree_path:
@@ -1328,35 +1771,56 @@ def _jitter_coal_times(tree_path, displace_dt=None, tree_units=TREE_UNITS_SUBSTI
         tree.encode_bipartitions(suppress_unifurcations=False)
         bipartition_maps.append(tree.split_bitmask_edge_map)
 
-    # Group contiguous linked internal clades that currently share the same age so
-    # jittering resolves within-tree ties without splitting linked clades apart.
-    visited = set()
-    chains = []
-    for tree_idx, tree in enumerate(tree_path):
-        for post_idx, node in enumerate(tree.postorder_internal_node_iter()):
-            key = (tree_idx, node)
-            if key in visited:
-                continue
-            bitmask = node.edge.split_bitmask
-            base_age = float(node.age)
-            clade_size = sum(1 for _ in node.leaf_iter())
-            linked = [(tree_idx, node)]
-            visited.add(key)
-            for next_idx in range(tree_idx + 1, path_length):
-                next_edge = bipartition_maps[next_idx].get(bitmask, None)
-                if next_edge is None or next_edge.head_node is None:
-                    break
-                next_node = next_edge.head_node
-                if next_node.is_leaf() or float(next_node.age) != base_age:
-                    break
-                next_key = (next_idx, next_node)
-                if next_key in visited:
-                    break
-                linked.append((next_idx, next_node))
-                visited.add(next_key)
-            chains.append((clade_size, post_idx, tree_idx, linked))
+    if link_all_segments:
+        clade_groups = {}
+        for tree_idx, tree in enumerate(tree_path):
+            node_labels = {}
+            for node in tree.postorder_node_iter():
+                if node.is_leaf():
+                    lbl = str(node.taxon.label) if node.taxon is not None else ""
+                    node_labels[node] = (lbl,)
+                else:
+                    clade_key = tuple(
+                        sorted(lbl for ch in node.child_node_iter() for lbl in node_labels[ch])
+                    )
+                    node_labels[node] = clade_key
+                    group_key = (clade_key, float(node.age))
+                    clade_groups.setdefault(group_key, []).append((tree_idx, node))
+        chains = [
+            (len(clade_key), clade_key, base_age, linked)
+            for (clade_key, base_age), linked in clade_groups.items()
+        ]
+        chains.sort(key=lambda item: (item[0], item[1], item[2]))
+    else:
+        # Group contiguous linked internal clades that currently share the same age so
+        # jittering resolves within-tree ties without splitting linked clades apart.
+        visited = set()
+        chains = []
+        for tree_idx, tree in enumerate(tree_path):
+            for post_idx, node in enumerate(tree.postorder_internal_node_iter()):
+                key = (tree_idx, node)
+                if key in visited:
+                    continue
+                bitmask = node.edge.split_bitmask
+                base_age = float(node.age)
+                clade_size = sum(1 for _ in node.leaf_iter())
+                linked = [(tree_idx, node)]
+                visited.add(key)
+                for next_idx in range(tree_idx + 1, path_length):
+                    next_edge = bipartition_maps[next_idx].get(bitmask, None)
+                    if next_edge is None or next_edge.head_node is None:
+                        break
+                    next_node = next_edge.head_node
+                    if next_node.is_leaf() or float(next_node.age) != base_age:
+                        break
+                    next_key = (next_idx, next_node)
+                    if next_key in visited:
+                        break
+                    linked.append((next_idx, next_node))
+                    visited.add(next_key)
+                chains.append((clade_size, post_idx, tree_idx, linked))
 
-    chains.sort(key=lambda item: (item[0], item[1], item[2]))
+        chains.sort(key=lambda item: (item[0], item[1], item[2]))
     used_times_by_tree = [set() for _ in range(path_length)]
 
     for _clade_size, _post_idx, _start_idx, linked in chains:
