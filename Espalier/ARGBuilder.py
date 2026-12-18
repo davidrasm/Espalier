@@ -28,7 +28,12 @@ from Espalier import Reconciler
 from Espalier import TreeOps
 from Espalier import Utils
 from Espalier.ARGNodeTypes import summarize_recombination_events
-from Espalier.Reconciler import ReconciledTree, tree_state_key
+from Espalier.Reconciler import (
+    ReconciledTree,
+    _resolve_polytomies_clone,
+    _tree_state_digest,
+    tree_state_key,
+)
 from Espalier.TreeTime import (
     TREE_UNITS_DATED,
     TREE_UNITS_SUBSTITUTIONS,
@@ -44,18 +49,33 @@ _ORIG_RECONCILE_LINKED_HEIGHTS = Reconciler.reconcile_linked_heights
 _ORIG_VITERBI = viterbi
 
 
+def _is_unpatched_method(obj, name, orig):
+    """Return True only when neither the class nor the instance has monkeypatched ``name``."""
+    return getattr(type(obj), name, None) is orig and name not in obj.__dict__
+
+
 class ARGBuilder(object):
 
     """
         ARGBuilder reconstructs ARGs from reconciled trees
     """
 
-    def __init__(self, reconciler, raxml, max_sample_size=10, **kwargs):
+    def __init__(
+        self,
+        reconciler,
+        raxml,
+        max_sample_size=10,
+        independent_segments=None,
+        **kwargs,
+    ):
         '''
             Parameters:
                 reconciler (Reconciler): instance of Reconciler class used to reconcile local trees
                 raxml (RAxML): instance of RAxML runner used to compute seq likelihoods
                 max_sample_size (int): maximum number of reconciled trees to sample per genomic region
+                independent_segments (bool or None): when True (reassortment mode), score each segment
+                    directly on its own alignment file with zero cross-segment sequence leakage.
+                    Defaults to reconciler.independent_segments if available, else False.
 
             Optional keyword arguments:
                 temp_dir (str): directory to store temp output
@@ -78,10 +98,15 @@ class ARGBuilder(object):
         self.raw_tree_units = raw_tree_units if raw_tree_units is not None else TREE_UNITS_SUBSTITUTIONS
         self.clock_rate = kwargs.get('clock_rate', getattr(reconciler, 'clock_rate', None))
         self.trellis_opt_branches = bool(kwargs.get('trellis_opt_branches', False))
+        if independent_segments is None:
+            self.independent_segments = bool(getattr(reconciler, 'independent_segments', False))
+        else:
+            self.independent_segments = bool(independent_segments)
+        self.ml_ref_trees = None
         self.last_clean_tree_path = None
         self._trellis_cache = None
 
-    def _trellis_cache_key(self, local_tree_files, seq_files, ref):
+    def _trellis_cache_key(self, local_tree_files, seq_files, ref, boundary_mode=False):
         try:
             ref_key = tree_state_key(ref)
         except Exception:
@@ -101,9 +126,12 @@ class ARGBuilder(object):
             getattr(self.reconciler, 'deduplicate', None),
             getattr(self.reconciler, 'tree_units', None),
             getattr(self.reconciler, 'clock_rate', None),
+            bool(getattr(self.reconciler, 'independent_segments', False)),
             self.tree_units,
             self.clock_rate,
             self.trellis_opt_branches,
+            bool(self.independent_segments),
+            bool(boundary_mode),
             getattr(self.raxml, 'model', None),
             getattr(self.raxml, 'precision', None),
         )
@@ -119,17 +147,28 @@ class ARGBuilder(object):
         cloned_sources = [list(src) for src in sources_array]
         return cloned_trellis, cloned_sources
 
-    def _get_or_build_trellis_bundle(self, local_tree_files, seq_files, ref, reuse_trellis=True):
+    def _get_or_build_trellis_bundle(
+        self, local_tree_files, seq_files, ref, reuse_trellis=True, boundary_mode=False
+    ):
         """Build or reuse the candidate trellis, likelihood array, and rSPR matrix."""
         self._get_genome_segments(seq_files)
         n_segments = len(self.segments)
+        boundary_mode = bool(boundary_mode)
 
+        build_unpatched = _is_unpatched_method(self, "_build_trellis", _ORIG_BUILD_TRELLIS)
+        like_unpatched = _is_unpatched_method(self, "_get_like_array", _ORIG_GET_LIKE_ARRAY)
         unpatched = (
-            type(self)._build_trellis is _ORIG_BUILD_TRELLIS
-            and type(self)._get_like_array is _ORIG_GET_LIKE_ARRAY
+            build_unpatched
+            and like_unpatched
             and _get_rSPR_array is _ORIG_GET_RSPR_ARRAY
         )
-        cache_key = self._trellis_cache_key(local_tree_files, seq_files, ref) if (reuse_trellis and unpatched) else None
+        cache_key = (
+            self._trellis_cache_key(
+                local_tree_files, seq_files, ref, boundary_mode=boundary_mode
+            )
+            if (reuse_trellis and unpatched)
+            else None
+        )
 
         if (
             cache_key is not None
@@ -141,24 +180,50 @@ class ARGBuilder(object):
                 self._trellis_cache["tree_trellis"],
                 self._trellis_cache["sources_array"],
             )
+            cached_ml_refs = self._trellis_cache.get("ml_ref_trees")
+            self.ml_ref_trees = (
+                [TreeOps.clone_tree(tr) for tr in cached_ml_refs]
+                if cached_ml_refs is not None
+                else None
+            )
             like_array = [list(row) for row in self._trellis_cache["like_array"]]
             rSPR_array = self._trellis_cache["rSPR_array"]
             return tree_trellis, sources_array, like_array, rSPR_array
 
-        tree_trellis, sources_array = self._build_trellis(local_tree_files, seq_files, ref)
+        ref_work = _resolve_polytomies_clone(ref)
+        self.ml_ref_trees = None
+        if build_unpatched:
+            tree_trellis, sources_array = self._build_trellis(
+                local_tree_files, seq_files, ref_work, boundary_mode=boundary_mode
+            )
+        else:
+            tree_trellis, sources_array = self._build_trellis(
+                local_tree_files, seq_files, ref_work
+            )
         for loc in range(n_segments):
-            tree_trellis[loc].append(TreeOps.clone_tree(ref))
+            tree_trellis[loc].append(TreeOps.clone_tree(ref_work))
             sources_array[loc].append('Consensus')
 
-        like_array = self._get_like_array(seq_files, tree_trellis)
+        if like_unpatched:
+            like_array = self._get_like_array(
+                seq_files, tree_trellis, ml_ref_trees=self.ml_ref_trees
+            )
+        else:
+            like_array = self._get_like_array(seq_files, tree_trellis)
         rSPR_array = _get_rSPR_array(tree_trellis)
 
         if cache_key is not None:
             cached_trellis, cached_sources = self._clone_trellis(tree_trellis, sources_array)
+            cached_ml_refs = (
+                [TreeOps.clone_tree(tr) for tr in self.ml_ref_trees]
+                if self.ml_ref_trees is not None
+                else None
+            )
             self._trellis_cache = {
                 "key": cache_key,
                 "tree_trellis": cached_trellis,
                 "sources_array": cached_sources,
+                "ml_ref_trees": cached_ml_refs,
                 "like_array": [list(row) for row in like_array],
                 "rSPR_array": rSPR_array,
             }
@@ -189,9 +254,20 @@ class ARGBuilder(object):
         boundary_mode = bool(kwargs.get('boundary_mode', False))
         reuse_trellis = bool(kwargs.get('reuse_trellis', True))
 
-        tree_trellis, sources_array, like_array, rSPR_array = self._get_or_build_trellis_bundle(
-            local_tree_files, seq_files, ref, reuse_trellis=reuse_trellis
-        )
+        if _is_unpatched_method(
+            self, "_get_or_build_trellis_bundle", _ORIG_GET_OR_BUILD_TRELLIS_BUNDLE
+        ):
+            tree_trellis, sources_array, like_array, rSPR_array = self._get_or_build_trellis_bundle(
+                local_tree_files,
+                seq_files,
+                ref,
+                reuse_trellis=reuse_trellis,
+                boundary_mode=boundary_mode,
+            )
+        else:
+            tree_trellis, sources_array, like_array, rSPR_array = self._get_or_build_trellis_bundle(
+                local_tree_files, seq_files, ref, reuse_trellis=reuse_trellis
+            )
         n_segments = len(self.segments)
 
         # Get recombination transition probs between trees based on SPR distances
@@ -280,9 +356,20 @@ class ARGBuilder(object):
         used_last_successful_ts = False
 
         # Build or reuse candidate trellis, likelihoods, and rSPR distances
-        tree_trellis, sources_array, like_array, rSPR_array = self._get_or_build_trellis_bundle(
-            local_tree_files, seq_files, ref, reuse_trellis=reuse_trellis
-        )
+        if _is_unpatched_method(
+            self, "_get_or_build_trellis_bundle", _ORIG_GET_OR_BUILD_TRELLIS_BUNDLE
+        ):
+            tree_trellis, sources_array, like_array, rSPR_array = self._get_or_build_trellis_bundle(
+                local_tree_files,
+                seq_files,
+                ref,
+                reuse_trellis=reuse_trellis,
+                boundary_mode=boundary_mode,
+            )
+        else:
+            tree_trellis, sources_array, like_array, rSPR_array = self._get_or_build_trellis_bundle(
+                local_tree_files, seq_files, ref, reuse_trellis=reuse_trellis
+            )
         tree_intervals = [(s.start, s.end) for s in self.segments]
         n_segments = len(self.segments)
 
@@ -470,32 +557,237 @@ class ARGBuilder(object):
             return ts, rec_rate, inferred_recomb_events, diagnostics
         return ts, rec_rate, inferred_recomb_events
 
-    def _build_trellis(self, local_tree_files, seq_files, ref):
+    def _score_candidate_trees_on_segment(
+        self,
+        trees,
+        seq_file,
+        local_tree,
+        loc,
+        run_temp_dir,
+        site_weights=None,
+        scale_substitutions=False,
+        clock_seq_file=None,
+    ):
+        """Score a list of candidate trees on a single segment alignment (batched when supported)."""
+        if not trees:
+            return []
+        seg_branch_scale = 1.0
+        scoring_trees = list(trees)
+        if self.tree_units == TREE_UNITS_DATED:
+            if self.clock_rate is not None and float(self.clock_rate) > 0.0:
+                seg_branch_scale = float(self.clock_rate)
+            else:
+                seg_branch_scale = estimate_tree_clock_scale(
+                    local_tree, clock_seq_file or seq_file
+                )
+        elif scale_substitutions and self.tree_units == TREE_UNITS_SUBSTITUTIONS:
+            target_length = float(local_tree.length())
+            if target_length > 0.0:
+                scoring_trees = [
+                    self._scale_tree_for_scoring(tr, target_length) for tr in scoring_trees
+                ]
+
+        if hasattr(self.raxml, "get_site_likelihoods_batch"):
+            site_batches = self.raxml.get_site_likelihoods_batch(
+                scoring_trees, seq_file, branch_scale=seg_branch_scale
+            )
+        else:
+            site_batches = []
+            for cand_idx, tr in enumerate(scoring_trees):
+                tree_file = os.path.join(
+                    run_temp_dir, f'temp_ref_seg{loc}_{cand_idx}.tre'
+                )
+                tr.write(
+                    path=tree_file,
+                    schema='newick',
+                    suppress_annotations=True,
+                    suppress_rooting=True,
+                )
+                site_batches.append(
+                    self.raxml.get_site_likelihoods(tree_file, seq_file)
+                )
+
+        return [
+            float(np.sum(site_likes))
+            if site_weights is None
+            else float(np.dot(site_likes, site_weights))
+            for site_likes in site_batches
+        ]
+
+    def _build_trellis(self, local_tree_files, seq_files, ref, boundary_mode=False):
         """
-            Build trellis of candidate trees by reconciling local trees against reference
+            Build trellis of candidate trees by reconciling local trees against reference.
+
+            In recombination mode (boundary_mode=False, independent_segments=False), preserves
+            the linear flanking-site scoring and adjacent-segment carry-over.
+            In reassortment mode (boundary_mode=True), reconciles every segment independently
+            against ``ref`` and pools top unique topologies symmetrically across all segments
+            so candidate sets are segment-order invariant, tracks explicit per-segment
+            ``ml_ref_trees`` for scaling in ``_get_like_array``, and excludes raw un-reconciled
+            ``ML`` trees from Viterbi candidates whenever ``min_alt_logl_gain > 0``.
+            When ``independent_segments=True``, scores ``seq_files[loc]`` directly with zero
+            cross-segment flanking-site leakage.
         """
 
         logging.info("Building tree trellis")
 
+        if not getattr(self, "segments", None) or len(self.segments) != len(seq_files):
+            self._get_genome_segments(seq_files)
+
+        ref = _resolve_polytomies_clone(ref)
         taxa = ref.taxon_namespace
         ref_topo_key = _rooted_topology_key(ref)
+        boundary_mode = bool(boundary_mode)
+        use_independent = bool(
+            self.independent_segments or getattr(self.reconciler, 'independent_segments', False)
+        )
+        n_segments = len(self.segments)
+        total_length = self.segments[-1].end
+        prior_gamma = getattr(self.reconciler, 'prior_gamma', 0.0)
+        beam_mode = getattr(self.reconciler, "beam_mode", "likelihood")
+        min_alt_logl_gain = float(getattr(self.reconciler, "min_alt_logl_gain", 0.0) or 0.0)
 
         os.makedirs(self.temp_dir, exist_ok=True)
         with tempfile.TemporaryDirectory(
             prefix="espalier_trellis_", dir=self.temp_dir
         ) as run_temp_dir:
-            temp_concat_file = os.path.join(run_temp_dir, 'temp_concat_seqs.fasta')
-            Utils.concate_aligns(seq_files, temp_concat_file)
+            temp_concat_file = None
+            if not use_independent:
+                temp_concat_file = os.path.join(run_temp_dir, 'temp_concat_seqs.fasta')
+                Utils.concate_aligns(seq_files, temp_concat_file)
 
-            tree_trellis = []
-            previous_trees = dendropy.TreeList()
-            previous_alt_steps = []
-            sampled_trees = dendropy.TreeList()
-            sources_array = []
+            if not boundary_mode:
+                tree_trellis = []
+                previous_trees = dendropy.TreeList()
+                previous_alt_steps = []
+                sources_array = []
+                ml_ref_trees = []
 
-            total_length = self.segments[-1].end
-            n_segments = len(self.segments)
-            prior_gamma = getattr(self.reconciler, 'prior_gamma', 0.0)
+                for loc in range(n_segments):
+                    logging.info("Segment = " + str(loc))
+                    seg = self.segments[loc]
+
+                    alt_file = local_tree_files[loc]
+                    with open(alt_file, 'r') as fh:
+                        local_tree = dendropy.Tree.get(
+                            file=fh,
+                            schema="newick",
+                            rooting="default-rooted",
+                            taxon_namespace=taxa,
+                            preserve_underscores=True,
+                        )
+                    local_tree = _resolve_polytomies_clone(local_tree)
+                    ml_ref_trees.append(TreeOps.clone_tree(local_tree))
+
+                    maf = MAF.get_maf_4cut(ref, local_tree)
+                    ml_alt_steps = max(0, len(maf) - 1)
+                    if use_independent:
+                        rec_seq_file, rec_start, rec_end = seq_files[loc], 0, seg.length
+                        site_weights = None
+                    else:
+                        rec_seq_file, rec_start, rec_end = temp_concat_file, seg.start, seg.end
+                        left_dists = np.abs(np.arange(0, seg.start) - seg.start)
+                        right_dists = np.abs(np.arange(seg.end, total_length) - seg.end)
+                        if prior_gamma == 0.0:
+                            site_weights = None
+                        else:
+                            site_weights = np.ones(total_length, dtype=float)
+                            if seg.start > 0:
+                                site_weights[:seg.start] = np.exp(-prior_gamma * left_dists)
+                            if seg.end < total_length:
+                                site_weights[seg.end:] = np.exp(-prior_gamma * right_dists)
+
+                    sampled_rec_trees = list(
+                        self.reconciler(
+                            ref,
+                            local_tree,
+                            TreeOps.clone_tree_list(maf),
+                            rec_seq_file,
+                            rec_start,
+                            rec_end,
+                        )
+                    )
+
+                    # Score all trees carried from the previous segment in one batched RAxML call
+                    new_sample_count = len(sampled_rec_trees)
+                    prev_list = list(previous_trees)
+                    if prev_list:
+                        prev_likes = self._score_candidate_trees_on_segment(
+                            prev_list,
+                            rec_seq_file,
+                            local_tree,
+                            loc,
+                            run_temp_dir,
+                            site_weights=site_weights,
+                            scale_substitutions=use_independent,
+                            clock_seq_file=seq_files[loc],
+                        )
+                        for tr, prev_k, tr_like in zip(
+                            prev_list, previous_alt_steps, prev_likes
+                        ):
+                            if prev_k > 0:
+                                tr_alt_steps = int(prev_k)
+                            elif _rooted_topology_key(tr) == ref_topo_key:
+                                tr_alt_steps = 0
+                            else:
+                                tr_alt_steps = max(1, int(MAF.get_spr_dist(ref, tr)))
+                            sampled_rec_trees.append(
+                                ReconciledTree(
+                                    parent=None,
+                                    tree=tr,
+                                    index='Previous',
+                                    like=tr_like,
+                                    source='Previous',
+                                    alt_steps=tr_alt_steps,
+                                )
+                            )
+
+                    if len(sampled_rec_trees) > self.max_sample_size:
+                        if beam_mode == "pareto":
+                            sampled_rec_trees = Reconciler.select_pareto_beam(
+                                sampled_rec_trees, self.max_sample_size
+                            )
+                        else:
+                            sampled_rec_trees.sort(key=lambda x: x.like)
+                            sampled_rec_trees = sampled_rec_trees[-self.max_sample_size:]
+                    sampled_sources = [s.source for s in sampled_rec_trees]
+
+                    previous_count = sum(1 for n in sampled_rec_trees if n.index == 'Previous')
+
+                    sampled_trees = dendropy.TreeList()
+                    sampled_trees.taxon_namespace = ref.taxon_namespace
+                    next_previous_alt_steps = []
+                    for nd in sampled_rec_trees:
+                        sampled_trees.append(TreeOps.clone_tree(nd.tree))
+                        next_previous_alt_steps.append(int(getattr(nd, "alt_steps", 0)))
+
+                    sampled_trees.append(local_tree)
+                    sampled_sources.append('ML')
+                    next_previous_alt_steps.append(ml_alt_steps)
+
+                    logging.info(
+                        f"Newly sampled trees : {new_sample_count}"
+                        + "; Previously sampled: "
+                        + f"{previous_count}"
+                    )
+
+                    tree_trellis.append(sampled_trees)
+                    previous_trees = sampled_trees
+                    previous_alt_steps = next_previous_alt_steps
+                    sources_array.append(sampled_sources)
+
+                self.ml_ref_trees = ml_ref_trees
+                return tree_trellis, sources_array
+
+            # Reassortment (boundary_mode=True):
+            # Pass 1: reconcile every segment independently against ref (order-invariant).
+            exclude_raw_ml = min_alt_logl_gain > 0.0
+            local_trees = []
+            ml_ref_trees = []
+            ml_alt_steps_list = []
+            per_seg_rec_trees = []
+            per_seg_site_weights = []
+            per_seg_score_files = []
 
             for loc in range(n_segments):
                 logging.info("Segment = " + str(loc))
@@ -510,113 +802,243 @@ class ARGBuilder(object):
                         taxon_namespace=taxa,
                         preserve_underscores=True,
                     )
+                local_tree = _resolve_polytomies_clone(local_tree)
+                local_trees.append(local_tree)
+                ml_ref_trees.append(TreeOps.clone_tree(local_tree))
 
                 maf = MAF.get_maf_4cut(ref, local_tree)
                 ml_alt_steps = max(0, len(maf) - 1)
-                sampled_rec_trees = list(
+                ml_alt_steps_list.append(ml_alt_steps)
+
+                if use_independent:
+                    rec_seq_file, rec_start, rec_end = seq_files[loc], 0, seg.length
+                    site_weights = None
+                else:
+                    rec_seq_file, rec_start, rec_end = temp_concat_file, seg.start, seg.end
+                    left_dists = np.abs(np.arange(0, seg.start) - seg.start)
+                    right_dists = np.abs(np.arange(seg.end, total_length) - seg.end)
+                    if prior_gamma == 0.0:
+                        site_weights = None
+                    else:
+                        site_weights = np.ones(total_length, dtype=float)
+                        if seg.start > 0:
+                            site_weights[:seg.start] = np.exp(-prior_gamma * left_dists)
+                        if seg.end < total_length:
+                            site_weights[seg.end:] = np.exp(-prior_gamma * right_dists)
+
+                rec_trees = list(
                     self.reconciler(
                         ref,
                         local_tree,
                         TreeOps.clone_tree_list(maf),
-                        temp_concat_file,
-                        seg.start,
-                        seg.end,
+                        rec_seq_file,
+                        rec_start,
+                        rec_end,
                     )
                 )
+                per_seg_rec_trees.append(rec_trees)
+                per_seg_site_weights.append(site_weights)
+                per_seg_score_files.append(rec_seq_file)
 
-                left_dists = np.abs(np.arange(0, seg.start) - seg.start)
-                right_dists = np.abs(np.arange(seg.end, total_length) - seg.end)
-                if prior_gamma == 0.0:
-                    site_weights = None
-                else:
-                    site_weights = np.ones(total_length, dtype=float)
-                    if seg.start > 0:
-                        site_weights[:seg.start] = np.exp(-prior_gamma * left_dists)
-                    if seg.end < total_length:
-                        site_weights[seg.end:] = np.exp(-prior_gamma * right_dists)
+            self.ml_ref_trees = ml_ref_trees
 
-                # Score all trees carried from the previous segment in one batched RAxML call
-                new_sample_count = len(sampled_rec_trees)
-                prev_list = list(previous_trees)
-                if prev_list:
-                    seg_branch_scale = 1.0
-                    if self.tree_units == TREE_UNITS_DATED:
-                        if self.clock_rate is not None and float(self.clock_rate) > 0.0:
-                            seg_branch_scale = float(self.clock_rate)
-                        else:
-                            seg_branch_scale = estimate_tree_clock_scale(local_tree, seq_files[loc])
-                    if hasattr(self.raxml, "get_site_likelihoods_batch"):
-                        prev_site_batches = self.raxml.get_site_likelihoods_batch(
-                            prev_list, temp_concat_file, branch_scale=seg_branch_scale
-                        )
+            # Pass 2: build a bounded, canonical, segment-order-invariant pool of unique
+            # candidate topologies across all segments.
+            pool_entries = {}
+            for loc in range(n_segments):
+                seg_rec = list(per_seg_rec_trees[loc])
+                if len(seg_rec) > self.max_sample_size:
+                    if beam_mode == "pareto":
+                        seg_ranked = Reconciler.select_pareto_beam(seg_rec, self.max_sample_size)
                     else:
-                        prev_site_batches = []
-                        for prev_idx, tr in enumerate(prev_list):
-                            tree_file = os.path.join(
-                                run_temp_dir, f'temp_ref_seg{loc}_{prev_idx}.tre'
-                            )
-                            tr.write(
-                                path=tree_file,
-                                schema='newick',
-                                suppress_annotations=True,
-                                suppress_rooting=True,
-                            )
-                            prev_site_batches.append(
-                                self.raxml.get_site_likelihoods(tree_file, temp_concat_file)
-                            )
-                    for tr, prev_k, site_likes in zip(
-                        prev_list, previous_alt_steps, prev_site_batches
-                    ):
-                        tr_like = (
-                            float(np.sum(site_likes))
-                            if site_weights is None
-                            else float(np.dot(site_likes, site_weights))
+                        seg_ranked = sorted(
+                            seg_rec,
+                            key=lambda nd: (
+                                float(nd.like),
+                                -int(getattr(nd, "alt_steps", 0)),
+                                _rooted_topology_key(nd.tree),
+                            ),
+                            reverse=True,
+                        )[: self.max_sample_size]
+                else:
+                    seg_ranked = sorted(
+                        seg_rec,
+                        key=lambda nd: (
+                            float(nd.like),
+                            -int(getattr(nd, "alt_steps", 0)),
+                            _rooted_topology_key(nd.tree),
+                        ),
+                        reverse=True,
+                    )
+
+                seen_in_seg = set()
+                seg_rank = 0
+                for nd in seg_ranked:
+                    topo_key = _rooted_topology_key(nd.tree)
+                    if topo_key in seen_in_seg:
+                        continue
+                    seen_in_seg.add(topo_key)
+                    raw_k = int(getattr(nd, "alt_steps", 0))
+                    if topo_key == ref_topo_key:
+                        eff_k = 0
+                    elif raw_k > 0:
+                        eff_k = raw_k
+                    else:
+                        eff_k = max(1, int(MAF.get_spr_dist(ref, nd.tree)))
+                    rep_key = (seg_rank, -float(nd.like), _tree_state_digest(nd.tree))
+                    entry = pool_entries.get(topo_key)
+                    if entry is None:
+                        pool_entries[topo_key] = {
+                            "best_rank": seg_rank,
+                            "seg_count": 1,
+                            "min_alt_steps": eff_k,
+                            "rep_key": rep_key,
+                            "tree": TreeOps.clone_tree(nd.tree),
+                        }
+                    else:
+                        entry["seg_count"] += 1
+                        if seg_rank < entry["best_rank"]:
+                            entry["best_rank"] = seg_rank
+                        if eff_k < entry["min_alt_steps"]:
+                            entry["min_alt_steps"] = eff_k
+                        if rep_key < entry["rep_key"]:
+                            entry["rep_key"] = rep_key
+                            entry["tree"] = TreeOps.clone_tree(nd.tree)
+                    seg_rank += 1
+
+                if not exclude_raw_ml:
+                    ml_tr = local_trees[loc]
+                    ml_key = _rooted_topology_key(ml_tr)
+                    if ml_key not in seen_in_seg:
+                        eff_k = (
+                            0
+                            if ml_key == ref_topo_key
+                            else max(1, int(ml_alt_steps_list[loc]))
                         )
-                        if prev_k > 0:
-                            tr_alt_steps = int(prev_k)
-                        elif _rooted_topology_key(tr) == ref_topo_key:
-                            tr_alt_steps = 0
+                        # Prefer any scored reconciled representative over an unscored ML tree
+                        # on the same topology while staying 100% segment-order invariant.
+                        rep_key = (0, math.inf, _tree_state_digest(ml_tr))
+                        entry = pool_entries.get(ml_key)
+                        if entry is None:
+                            pool_entries[ml_key] = {
+                                "best_rank": 0,
+                                "seg_count": 1,
+                                "min_alt_steps": eff_k,
+                                "rep_key": rep_key,
+                                "tree": TreeOps.clone_tree(ml_tr),
+                            }
                         else:
-                            tr_alt_steps = max(1, int(MAF.get_spr_dist(ref, tr)))
+                            entry["seg_count"] += 1
+                            if 0 < entry["best_rank"]:
+                                entry["best_rank"] = 0
+                            if eff_k < entry["min_alt_steps"]:
+                                entry["min_alt_steps"] = eff_k
+                            if rep_key < entry["rep_key"]:
+                                entry["rep_key"] = rep_key
+                                entry["tree"] = TreeOps.clone_tree(ml_tr)
+
+            max_pool_size = max(int(self.max_sample_size) * 2, n_segments * 2, 16)
+            ordered_pool_keys = sorted(
+                pool_entries.keys(),
+                key=lambda k: (
+                    pool_entries[k]["best_rank"],
+                    -pool_entries[k]["seg_count"],
+                    pool_entries[k]["min_alt_steps"],
+                    k,
+                ),
+            )[:max_pool_size]
+            global_pool = [
+                (
+                    pool_entries[k]["tree"],
+                    pool_entries[k]["min_alt_steps"],
+                    k,
+                )
+                for k in ordered_pool_keys
+            ]
+
+            # Pass 3: score pooled topologies symmetrically on every segment and select
+            # top candidates deterministically.
+            tree_trellis = []
+            sources_array = []
+            for loc in range(n_segments):
+                local_tree = local_trees[loc]
+                sampled_rec_trees = list(per_seg_rec_trees[loc])
+                new_sample_count = len(sampled_rec_trees)
+                skip_keys = {_rooted_topology_key(nd.tree) for nd in sampled_rec_trees}
+                if not exclude_raw_ml:
+                    skip_keys.add(_rooted_topology_key(local_tree))
+
+                pool_to_score = [
+                    (tr, eff_k)
+                    for (tr, eff_k, topo_key) in global_pool
+                    if topo_key not in skip_keys
+                ]
+                if pool_to_score:
+                    pool_trees = [item[0] for item in pool_to_score]
+                    pool_likes = self._score_candidate_trees_on_segment(
+                        pool_trees,
+                        per_seg_score_files[loc],
+                        local_tree,
+                        loc,
+                        run_temp_dir,
+                        site_weights=per_seg_site_weights[loc],
+                        scale_substitutions=use_independent,
+                        clock_seq_file=seq_files[loc],
+                    )
+                    for (tr, eff_k), tr_like in zip(pool_to_score, pool_likes):
                         sampled_rec_trees.append(
                             ReconciledTree(
                                 parent=None,
-                                tree=tr,
+                                tree=TreeOps.clone_tree(tr),
                                 index='Previous',
                                 like=tr_like,
                                 source='Previous',
-                                alt_steps=tr_alt_steps,
+                                alt_steps=eff_k,
                             )
                         )
 
                 if len(sampled_rec_trees) > self.max_sample_size:
-                    if getattr(self.reconciler, "beam_mode", "likelihood") == "pareto":
+                    if beam_mode == "pareto":
                         sampled_rec_trees = Reconciler.select_pareto_beam(
                             sampled_rec_trees, self.max_sample_size
                         )
                     else:
-                        sampled_rec_trees.sort(key=lambda x: x.like)
+                        sampled_rec_trees.sort(
+                            key=lambda x: (
+                                float(x.like),
+                                -int(getattr(x, "alt_steps", 0)),
+                                _rooted_topology_key(x.tree),
+                            )
+                        )
                         sampled_rec_trees = sampled_rec_trees[-self.max_sample_size:]
-                sampled_sources = [s.source for s in sampled_rec_trees]
+                else:
+                    sampled_rec_trees.sort(
+                        key=lambda x: (
+                            float(x.like),
+                            -int(getattr(x, "alt_steps", 0)),
+                            _rooted_topology_key(x.tree),
+                        )
+                    )
 
+                sampled_sources = [s.source for s in sampled_rec_trees]
                 previous_count = sum(1 for n in sampled_rec_trees if n.index == 'Previous')
 
                 sampled_trees = dendropy.TreeList()
                 sampled_trees.taxon_namespace = ref.taxon_namespace
-                next_previous_alt_steps = []
                 for nd in sampled_rec_trees:
                     sampled_trees.append(TreeOps.clone_tree(nd.tree))
-                    next_previous_alt_steps.append(int(getattr(nd, "alt_steps", 0)))
 
-                sampled_trees.append(local_tree)
-                sampled_sources.append('ML')
-                next_previous_alt_steps.append(ml_alt_steps)
+                if not exclude_raw_ml:
+                    sampled_trees.append(local_tree)
+                    sampled_sources.append('ML')
 
-                logging.info(f"Newly sampled trees : {new_sample_count}" + "; Previously sampled: " + f"{previous_count}")
+                logging.info(
+                    f"Newly sampled trees : {new_sample_count}"
+                    + "; Previously sampled: "
+                    + f"{previous_count}"
+                )
 
                 tree_trellis.append(sampled_trees)
-                previous_trees = sampled_trees
-                previous_alt_steps = next_previous_alt_steps
                 sources_array.append(sampled_sources)
 
             return tree_trellis, sources_array
@@ -654,7 +1076,7 @@ class ARGBuilder(object):
                 edge.length = float(edge.length) * scale
         return scaled
 
-    def _get_like_array(self, seq_files, tree_array):
+    def _get_like_array(self, seq_files, tree_array, ml_ref_trees=None):
         """
             Compute likelihood for all trees in tree_array using batched RAxML scoring
         """
@@ -662,31 +1084,47 @@ class ARGBuilder(object):
         like_array = []
         segments = len(seq_files)
         use_batch = hasattr(self.raxml, "get_tree_likelihoods_batch")
+        ref_trees = ml_ref_trees if ml_ref_trees is not None else self.ml_ref_trees
+        if ref_trees is not None and len(ref_trees) != segments:
+            ref_trees = None
+
         for loc in range(segments):
             seq_file = seq_files[loc]
             trees = list(tree_array[loc])
+            ml_ref = ref_trees[loc] if ref_trees is not None else None
             seg_branch_scale = 1.0
             scoring_trees = trees
             if self.tree_units == TREE_UNITS_DATED and trees:
                 if self.clock_rate is not None and float(self.clock_rate) > 0.0:
                     seg_branch_scale = float(self.clock_rate)
                 else:
-                    # Prefer the segment ML tree (penultimate before Consensus) as reference scale.
-                    ref_tree = trees[-2] if len(trees) >= 2 else trees[0]
+                    # Prefer the explicit per-segment ML reference tree; fall back to
+                    # penultimate candidate (before Consensus) when called directly.
+                    ref_tree = (
+                        ml_ref
+                        if ml_ref is not None
+                        else (trees[-2] if len(trees) >= 2 else trees[0])
+                    )
                     seg_branch_scale = estimate_tree_clock_scale(ref_tree, seq_file)
             elif (
                 not self.trellis_opt_branches
                 and self.tree_units == TREE_UNITS_SUBSTITUTIONS
-                and len(trees) >= 2
+                and trees
             ):
-                # Match candidate total divergence to the segment ML tree (penultimate before
-                # Consensus) strictly on temporary scoring clones so gene-rate heterogeneity
+                # Match candidate total divergence to the segment ML reference tree
+                # strictly on temporary scoring clones so gene-rate heterogeneity
                 # does not penalize Consensus/Reconciled/Previous topologies under --opt-branches off.
-                target_length = float(trees[-2].length())
-                if target_length > 0.0:
-                    scoring_trees = [
-                        self._scale_tree_for_scoring(tr, target_length) for tr in trees
-                    ]
+                scale_ref_tree = (
+                    ml_ref
+                    if ml_ref is not None
+                    else (trees[-2] if len(trees) >= 2 else None)
+                )
+                if scale_ref_tree is not None:
+                    target_length = float(scale_ref_tree.length())
+                    if target_length > 0.0:
+                        scoring_trees = [
+                            self._scale_tree_for_scoring(tr, target_length) for tr in trees
+                        ]
             if use_batch and scoring_trees:
                 batch_kwargs = {"branch_scale": seg_branch_scale}
                 if self.trellis_opt_branches:
@@ -754,15 +1192,33 @@ class ARGBuilder(object):
             opportunity_scale = 1.0 if boundary_mode else float(seg_lengths[loc - 1])
 
             for i, tree_i in enumerate(prev_trees):
-                tree_length = max(float(tree_i.length()), 1e-12)
-                lambda_rec = max(float(rec_rate) * opportunity_scale * tree_length, 1e-12)
-                # Smoothly map lambda_rec -> per-SPR probability p in (0, 0.5):
-                # equals lambda_rec in the small-rate limit, stays < 0.5 when lambda_rec >> 1.
-                p_spr = min(max(lambda_rec / (1.0 + 2.0 * lambda_rec), 1e-300), 1.0 - 1e-15)
-                log_p_spr = math.log(p_spr)
-                log_one_minus_p = math.log1p(-p_spr)
+                if not boundary_mode:
+                    tree_length = max(float(tree_i.length()), 1e-12)
+                    lambda_rec = max(float(rec_rate) * opportunity_scale * tree_length, 1e-12)
+                    # Smoothly map lambda_rec -> per-SPR probability p in (0, 0.5):
+                    # equals lambda_rec in the small-rate limit, stays < 0.5 when lambda_rec >> 1.
+                    p_spr = min(max(lambda_rec / (1.0 + 2.0 * lambda_rec), 1e-300), 1.0 - 1e-15)
+                    log_p_spr = math.log(p_spr)
+                    log_one_minus_p = math.log1p(-p_spr)
 
                 for j, tree_j in enumerate(trees):
+                    if boundary_mode:
+                        # Symmetric average tree length normalized by branch count (2n - 3)
+                        # so p_spr reflects a specific per-edge move probability rather than
+                        # saturating at 0.5 (-0.693 nats/SPR) on multi-decade dated trees.
+                        tree_length = max(
+                            0.5 * (float(tree_i.length()) + float(tree_j.length())), 1e-12
+                        )
+                        n_edges = float(max(1, len(tree_i) + len(tree_j) - 3))
+                        lambda_rec = max(
+                            float(rec_rate) * opportunity_scale * tree_length / n_edges, 1e-12
+                        )
+                        p_spr = min(
+                            max(lambda_rec / (1.0 + 2.0 * lambda_rec), 1e-300), 1.0 - 1e-15
+                        )
+                        log_p_spr = math.log(p_spr)
+                        log_one_minus_p = math.log1p(-p_spr)
+
                     if rSPR_array is not None:
                         rSPR = rSPR_array[loc][i][j]
                     else:
@@ -787,6 +1243,7 @@ class ARGBuilder(object):
         return trans_probs
 
 
+_ORIG_GET_OR_BUILD_TRELLIS_BUNDLE = ARGBuilder._get_or_build_trellis_bundle
 _ORIG_BUILD_TRELLIS = ARGBuilder._build_trellis
 _ORIG_GET_LIKE_ARRAY = ARGBuilder._get_like_array
 _ORIG_GET_RECOMB_TRANS_PROBS = ARGBuilder._get_recomb_trans_probs

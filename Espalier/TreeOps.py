@@ -156,6 +156,9 @@ def add_deep_root(tree,reroot=True,min_root_height=None,tree_units=TREE_UNITS_SU
     
     # Reuse or add taxon label for dummy node without duplicating in shared namespace
     dummy.taxon = new_tree.taxon_namespace.require_taxon(label="dummy")
+    # Anchor dummy outgroup at age 0.0 so calc_consistent_node_ages in dated mode
+    # retains cached _tip_age values on real tips rather than re-deriving them.
+    dummy._tip_age = 0.0
     
     return new_tree
 

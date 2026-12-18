@@ -20,6 +20,7 @@ import tempfile
 
 from Bio import SeqIO
 from Bio.SeqRecord import SeqRecord
+import dendropy
 import numpy as np
 
 from Espalier import TreeOps
@@ -116,18 +117,45 @@ def _tree_state_digest(tree):
     return root_h.digest()
 
 
+def _has_polytomy(tree):
+    """Return True if any internal node in ``tree`` has more than 2 children."""
+    if tree is None or tree.seed_node is None:
+        return False
+    return any(len(nd.child_nodes()) > 2 for nd in tree.postorder_internal_node_iter())
+
+
+def _resolve_polytomies_clone(tree):
+    """Return a deterministically binarized clone when ``tree`` has polytomies, else ``tree``."""
+    if not _has_polytomy(tree):
+        return tree
+    cloned = TreeOps.clone_tree(tree)
+    canonicalize_tree(cloned)
+    cloned.resolve_polytomies(limit=2, update_bipartitions=False)
+    return cloned
+
+
 class Reconciler(object):
 
     """
         A callable class used to reconcile topological differences between pairs of trees
     """
 
-    def __init__(self, raxml, lower_bound_ratio=0.1, prior_gamma=0.0, **kwargs):
+    def __init__(
+        self,
+        raxml,
+        lower_bound_ratio=0.1,
+        prior_gamma=0.0,
+        independent_segments=False,
+        **kwargs,
+    ):
         '''
             Parameters:
                 raxml (RAxML): instance of RAxML runner used to compute seq likelihoods
                 lower_bound_ratio (float): lower bound ratio used by branch-and-bound algorithm
                 prior_gamma (float): rate at which likelihood contribution from external sites decays exponentially
+                independent_segments (bool): when True (reassortment mode), isolate scoring strictly
+                    to each segment's own sites (no cross-segment prior_gamma leakage) and normalize
+                    working ref branch lengths to alt.length() in substitution mode (default False).
 
             Optional keyword arguments:
                 temp_dir (str): directory to store temp output
@@ -151,6 +179,7 @@ class Reconciler(object):
         self.raxml = raxml
         self.lower_bound_ratio = lower_bound_ratio
         self.prior_gamma = prior_gamma
+        self.independent_segments = bool(independent_segments)
         self.temp_dir = kwargs.get('temp_dir', './')
         self.beam_width = kwargs.get('beam_width', 256)
         beam_mode = str(kwargs.get('beam_mode', 'likelihood')).strip().lower()
@@ -229,17 +258,17 @@ class Reconciler(object):
             self._score_cache.popitem(last=False)
 
     def _reduce_site_likelihoods(self, site_likes, site_weights):
-        if site_weights is None:
-            return float(np.sum(site_likes))
         arr = np.asarray(site_likes, dtype=float)
         if (
-            arr.size != site_weights.size
-            and self._active_site_slice is not None
+            self._active_site_slice is not None
             and self._untrimmed_seq_length is not None
             and arr.size == self._untrimmed_seq_length
+            and arr.size != (self._active_site_slice[1] - self._active_site_slice[0])
         ):
             s0, s1 = self._active_site_slice
             arr = arr[s0:s1]
+        if site_weights is None:
+            return float(np.sum(arr))
         return float(np.dot(arr, site_weights))
 
     def _select_pair_branches(
@@ -349,42 +378,92 @@ class Reconciler(object):
         # Precompute site discount weights once per reconciliation call and trim
         # zero-weight flanking sites (weight <= 1e-12) when prior_gamma > 0 so
         # dead flanking segments are not written or scored in RAxML.
-        left_dists = np.abs(np.arange(0, start_pos) - start_pos)
-        right_dists = np.abs(np.arange(end_pos, total_length) - end_pos)
+        # In independent_segments mode (reassortment), strictly isolate the active
+        # segment [start_pos, end_pos) with zero flanking-site leakage.
         self._active_site_slice = (0, total_length)
         self._untrimmed_seq_length = total_length
-        if self.prior_gamma == 0.0:
+        if self.independent_segments:
             site_weights = None
+            if start_pos > 0 or end_pos < total_length:
+                self._active_site_slice = (start_pos, end_pos)
+                trimmed_records = {}
+                for alias, rec in seq_dict.items():
+                    rec_id = rec.id
+                    if rec_id not in trimmed_records:
+                        trimmed_records[rec_id] = SeqRecord(
+                            rec.seq[start_pos:end_pos],
+                            id=rec.id,
+                            name=rec.name,
+                            description=rec.description,
+                        )
+                    seq_dict[alias] = trimmed_records[rec_id]
+                end_pos = end_pos - start_pos
+                start_pos = 0
+            left_dists = np.array([], dtype=float)
+            right_dists = np.array([], dtype=float)
         else:
-            site_weights = np.ones(total_length, dtype=float)
-            if start_pos > 0:
-                site_weights[:start_pos] = np.exp(-self.prior_gamma * left_dists)
-            if end_pos < total_length:
-                site_weights[end_pos:] = np.exp(-self.prior_gamma * right_dists)
-            if self.prior_gamma > 0.0:
-                active_idx = np.flatnonzero(site_weights > 1e-12)
-                if active_idx.size > 0:
-                    active_start = int(active_idx[0])
-                    active_end = int(active_idx[-1]) + 1
-                    if active_start > 0 or active_end < total_length:
-                        self._active_site_slice = (active_start, active_end)
-                        trimmed_records = {}
-                        for alias, rec in seq_dict.items():
-                            rec_id = rec.id
-                            if rec_id not in trimmed_records:
-                                trimmed_records[rec_id] = SeqRecord(
-                                    rec.seq[active_start:active_end],
-                                    id=rec.id,
-                                    name=rec.name,
-                                    description=rec.description,
-                                )
-                            seq_dict[alias] = trimmed_records[rec_id]
-                        site_weights = site_weights[active_start:active_end]
-                        start_pos = start_pos - active_start
-                        end_pos = end_pos - active_start
-                        trimmed_len = active_end - active_start
-                        left_dists = np.abs(np.arange(0, start_pos) - start_pos)
-                        right_dists = np.abs(np.arange(end_pos, trimmed_len) - end_pos)
+            left_dists = np.abs(np.arange(0, start_pos) - start_pos)
+            right_dists = np.abs(np.arange(end_pos, total_length) - end_pos)
+            if self.prior_gamma == 0.0:
+                site_weights = None
+            else:
+                site_weights = np.ones(total_length, dtype=float)
+                if start_pos > 0:
+                    site_weights[:start_pos] = np.exp(-self.prior_gamma * left_dists)
+                if end_pos < total_length:
+                    site_weights[end_pos:] = np.exp(-self.prior_gamma * right_dists)
+                if self.prior_gamma > 0.0:
+                    active_idx = np.flatnonzero(site_weights > 1e-12)
+                    if active_idx.size > 0:
+                        active_start = int(active_idx[0])
+                        active_end = int(active_idx[-1]) + 1
+                        if active_start > 0 or active_end < total_length:
+                            self._active_site_slice = (active_start, active_end)
+                            trimmed_records = {}
+                            for alias, rec in seq_dict.items():
+                                rec_id = rec.id
+                                if rec_id not in trimmed_records:
+                                    trimmed_records[rec_id] = SeqRecord(
+                                        rec.seq[active_start:active_end],
+                                        id=rec.id,
+                                        name=rec.name,
+                                        description=rec.description,
+                                    )
+                                seq_dict[alias] = trimmed_records[rec_id]
+                            site_weights = site_weights[active_start:active_end]
+                            start_pos = start_pos - active_start
+                            end_pos = end_pos - active_start
+                            trimmed_len = active_end - active_start
+                            left_dists = np.abs(np.arange(0, start_pos) - start_pos)
+                            right_dists = np.abs(np.arange(end_pos, trimmed_len) - end_pos)
+
+        # Resolve any polytomies on working clones so regrafting and RAxML stay strictly binary.
+        ref = _resolve_polytomies_clone(ref)
+        alt = _resolve_polytomies_clone(alt)
+        if any(_has_polytomy(st) for st in maf):
+            maf = dendropy.TreeList(
+                [_resolve_polytomies_clone(st) for st in maf],
+                taxon_namespace=getattr(maf, "taxon_namespace", ref.taxon_namespace),
+            )
+
+        # In independent-segment substitution mode (reassortment), rescale a working
+        # copy of ref to match alt's total divergence so slower/faster segments (e.g.
+        # flu MP vs HA) do not suffer systematic branch-scale logL bias during regrafting.
+        if self.independent_segments and self.tree_units == TREE_UNITS_SUBSTITUTIONS:
+            ref_len = float(ref.length())
+            alt_len = float(alt.length())
+            if (
+                math.isfinite(ref_len)
+                and math.isfinite(alt_len)
+                and ref_len > 0.0
+                and alt_len > 0.0
+                and not math.isclose(ref_len, alt_len, rel_tol=1e-6, abs_tol=0.0)
+            ):
+                scale = alt_len / ref_len
+                ref = TreeOps.clone_tree(ref)
+                for edge in ref.postorder_edge_iter():
+                    if edge.length is not None and edge.length > 0.0:
+                        edge.length = float(edge.length) * scale
 
         self._sequence_file_cache = {}
         self._active_subset_seq_key = None
@@ -982,6 +1061,7 @@ def attach_subtree(
 
     attachment_parent_node = attachment_edge.tail_node
     attachment_sister_node = attachment_edge.head_node
+    orig_root_edge_length = attachment_sister_node.edge_length
     deep_rooted = False
     if not attachment_parent_node:
         logging.debug("Deep rooting tree")
@@ -1011,6 +1091,18 @@ def attach_subtree(
         if attachment_parent_height < subtree_height:
             logging.debug("Parent height is below subtree height (different segment clock scale)")
 
+    # Snapshot dated tip ages on attachment_sister_node BEFORE pruning it from rec_tree,
+    # otherwise pruning deletes those leaves from rec_tree and resets historical tips to age 0.0.
+    sister_tip_age_map = None
+    if normalized_units == TREE_UNITS_DATED:
+        if midpoint:
+            calc_consistent_node_ages(rec_tree, tree_units=tree_units)
+        sister_tip_age_map = {
+            lf.taxon.label: float(getattr(lf, "_tip_age", lf.age))
+            for lf in attachment_sister_node.leaf_iter()
+            if lf.taxon is not None
+        }
+
     graft_node = attachment_parent_node.new_child()
 
     sister_subtree = TreeOps.extract_subtree(rec_tree, attachment_sister_node)
@@ -1018,16 +1110,11 @@ def attach_subtree(
         attachment_sister_node, update_bipartitions=False, suppress_unifurcations=True
     )
 
-    # Preserve dated tip ages across extracted sister subtree if present.
-    if normalized_units == TREE_UNITS_DATED:
-        tip_age_map = {
-            lf.taxon.label: float(getattr(lf, "_tip_age", lf.age))
-            for lf in rec_tree.leaf_node_iter()
-            if lf.taxon is not None
-        }
+    # Restore dated tip ages onto the extracted sister subtree.
+    if sister_tip_age_map:
         for lf in sister_subtree.leaf_node_iter():
-            if lf.taxon is not None and lf.taxon.label in tip_age_map:
-                lf._tip_age = tip_age_map[lf.taxon.label]
+            if lf.taxon is not None and lf.taxon.label in sister_tip_age_map:
+                lf._tip_age = sister_tip_age_map[lf.taxon.label]
 
     if midpoint:
         graft_node.edge.length = attachment_edge_length / 2.0
@@ -1068,7 +1155,7 @@ def attach_subtree(
             d_sub = (
                 float(existing_sub_len)
                 if existing_sub_len is not None and float(existing_sub_len) > 0.0
-                else attachment_edge_length / 2.0
+                else (min_edge_length if deep_rooted else attachment_edge_length / 2.0)
             )
 
         if deep_rooted:
@@ -1076,11 +1163,11 @@ def attach_subtree(
             if d_sis is not None:
                 lower_len = max(d_sis, min_edge_length)
             else:
-                existing_sis_len = sister_subtree.seed_node.edge.length
+                # Do not inherit the synthetic ~1.0 stem length injected by add_deep_root.
                 lower_len = (
-                    float(existing_sis_len)
-                    if existing_sis_len is not None and float(existing_sis_len) > 0.0
-                    else attachment_edge_length / 2.0
+                    float(orig_root_edge_length)
+                    if orig_root_edge_length is not None and float(orig_root_edge_length) > 0.0
+                    else min_edge_length
                 )
         else:
             if d_sis is not None and 0.0 <= d_sis <= attachment_edge_length:
@@ -1154,6 +1241,11 @@ def attach_subtree(
     if deep_rooted:
         rec_tree = TreeOps.remove_deep_root(rec_tree)
 
+    if not midpoint and normalized_units == TREE_UNITS_DATED:
+        # Keep branch lengths clock-consistent with preserved dated _tip_age values
+        # even when max_height < min_height clamped a regraft edge to 0.0.
+        calc_consistent_node_ages(rec_tree, tree_units=tree_units, embed=True)
+
     for edge in rec_tree.postorder_edge_iter():
         if edge.length is not None and edge.length < 0.0:
             edge.length = min_edge_length
@@ -1200,9 +1292,38 @@ def reconcile_linked_heights(
         min_branch_length = max(0.0, float(min_branch_length))
 
     path_length = len(tree_path)
+    harmonized_tip_ages = None
+    if mode == TREE_UNITS_DATED:
+        # Harmonize heterochronous tip ages across all segments via segment-order-invariant
+        # per-taxon medians before reconciling internal heights, preventing segment-order
+        # drift and child >= parent mismatches in downstream TreeSequence conversion.
+        tip_age_samples = {}
+        for tree in tree_path:
+            calc_consistent_node_ages(tree, tree_units=mode)
+            for lf in tree.leaf_node_iter():
+                if lf.taxon is not None:
+                    label = lf.taxon.label
+                    age = float(getattr(lf, "_tip_age", lf.age))
+                    tip_age_samples.setdefault(label, []).append(age)
+        raw_medians = {
+            label: max(0.0, float(np.median(vals)))
+            for label, vals in tip_age_samples.items()
+        }
+        if raw_medians:
+            min_tip_age = min(raw_medians.values())
+            harmonized_tip_ages = {
+                label: max(0.0, age - min_tip_age)
+                for label, age in raw_medians.items()
+            }
+
     bipartition_maps = []
     for tree in tree_path:
-        calc_consistent_node_ages(tree, tree_units=mode, embed=True)
+        calc_consistent_node_ages(
+            tree,
+            tree_units=mode,
+            tip_ages=harmonized_tip_ages,
+            embed=True,
+        )
         tree.encode_bipartitions(suppress_unifurcations=False)
         bipartition_maps.append(tree.split_bitmask_edge_map)
 
