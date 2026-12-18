@@ -31,7 +31,6 @@ import sys
 import tempfile
 import argparse
 import datetime
-import inspect
 import logging
 import numpy as np
 
@@ -338,28 +337,6 @@ def _canonical_exposure_treesequence(clean_tree_path, tree_intervals, tree_units
     return converter_result[0] if isinstance(converter_result, tuple) else converter_result
 
 
-def _compute_order_invariant_genome_exposure(clean_tree_path, scar_model=None):
-    """Compute order-invariant whole-genome lineage-time exposure from local segment trees.
-
-    Matches CoalRe's observability-adjusted denominator:
-    ``E_genome = (1 - 2^(1 - K)) * mean(L(T_s))``.
-    Delegates to ``scar_model.compute_genome_exposure_from_trees`` when available.
-    """
-    if not clean_tree_path:
-        return None, None, None
-    n_segments = len(clean_tree_path)
-    tree_lengths = sorted(float(tree.length()) for tree in clean_tree_path)
-    mean_tree_length = float(np.mean(tree_lengths)) if tree_lengths else 0.0
-    obs_factor = (1.0 - 2.0 ** (1 - n_segments)) if n_segments >= 2 else 0.0
-    compute_fn = getattr(scar_model, "compute_genome_exposure_from_trees", None)
-    if callable(compute_fn):
-        raw_val = compute_fn(clean_tree_path, n_segments=n_segments)
-        genome_exposure = float(raw_val[0] if isinstance(raw_val, tuple) else raw_val)
-    else:
-        genome_exposure = float(obs_factor * mean_tree_length)
-    return genome_exposure, mean_tree_length, obs_factor
-
-
 def _classify_rate_against_bounds(rate, bounds, scar_model=None):
     """Classify a rate against optimization bounds without leaking stale unidentifiable flags."""
     if scar_model is not None and hasattr(scar_model, "_classify_rate_estimate"):
@@ -422,10 +399,13 @@ def apply_order_invariant_rate_estimate(
             1,
             int(getattr(scar_model, "n_boundaries", 0) or max(1, n_segments - 1)),
         )
-        genome_exposure, mean_tree_length, obs_factor = _compute_order_invariant_genome_exposure(
-            clean_tree_path, scar_model=scar_model
+        obs_factor = (1.0 - 2.0 ** (1 - n_segments)) if n_segments >= 2 else 0.0
+        genome_exposure = float(
+            scar_model.compute_genome_exposure_from_trees(
+                clean_tree_path, n_segments=n_segments
+            )
         )
-        if genome_exposure is None or not np.isfinite(genome_exposure) or genome_exposure <= 0.0:
+        if not np.isfinite(genome_exposure) or genome_exposure <= 0.0 or obs_factor <= 0.0:
             logger.warning(
                 "  Order-invariant rate estimate unavailable (no positive genome exposure); "
                 "keeping the ARG-based MLE"
@@ -435,12 +415,8 @@ def apply_order_invariant_rate_estimate(
         # (no 1 - 2^(1 - K) non-splitting fraction), so the order-invariant
         # per-boundary exposure is (K - 1) * mean(tree.length()), whereas CoalRe's
         # whole-genome exposure is (1 - 2^(1 - K)) * mean(tree.length()).
-        effective_mean_length = (
-            float(genome_exposure) / float(obs_factor)
-            if obs_factor is not None and obs_factor > 0.0
-            else float(mean_tree_length)
-        )
-        per_boundary_exposure = float(effective_mean_length) * float(n_boundaries)
+        mean_tree_length = float(genome_exposure) / float(obs_factor)
+        per_boundary_exposure = float(mean_tree_length) * float(n_boundaries)
         exposure_source = "clean_tree_path_genome"
         scar_model.last_recomb_exposure = per_boundary_exposure
     else:
@@ -453,19 +429,30 @@ def apply_order_invariant_rate_estimate(
             )
             return None
         per_boundary_exposure = float(per_boundary_exposure)
-        n_segments_est = n_boundaries + 1
-        obs_factor = 1.0 - 2.0 ** (1 - n_segments_est)
+        n_segments = n_boundaries + 1
+        obs_factor = 1.0 - 2.0 ** (1 - n_segments)
         mean_tree_length = per_boundary_exposure / float(n_boundaries)
         genome_exposure = float(obs_factor) * float(mean_tree_length)
         exposure_source = "reported_arg"
 
-    unconstrained_genome_rate = float(event_count) / float(genome_exposure)
-    unconstrained_per_boundary_rate = float(event_count) / float(per_boundary_exposure)
     lower, upper = float(scar_model.bounds[0]), float(scar_model.bounds[1])
-    per_boundary_rate = float(np.clip(unconstrained_per_boundary_rate, lower, upper))
     genome_lower = lower * float(n_boundaries)
     genome_upper = upper * float(n_boundaries)
-    genome_rate = float(np.clip(unconstrained_genome_rate, genome_lower, genome_upper))
+    genome_rate, genome_diag = scar_model.estimate_genome_rate_from_event_count(
+        event_count,
+        genome_exposure,
+        bounds=(genome_lower, genome_upper),
+        n_segments=n_segments,
+    )
+    if genome_rate is None:
+        logger.warning(
+            "  Order-invariant rate estimate unavailable (no positive genome exposure); "
+            "keeping the ARG-based MLE"
+        )
+        return None
+    unconstrained_genome_rate = float(genome_diag["unconstrained_genome_rate"])
+    unconstrained_per_boundary_rate = float(event_count) / float(per_boundary_exposure)
+    per_boundary_rate = float(np.clip(unconstrained_per_boundary_rate, lower, upper))
 
     diagnostics["exposure_source"] = exposure_source
     diagnostics["scar_mle_rate"] = mle_rate
@@ -1816,18 +1803,6 @@ def _resolve_input_dir(path_arg, base_dir, default_subpath):
     return cwd_candidate
 
 
-def _supports_kwarg(callable_obj, name):
-    """Return True if ``callable_obj`` accepts keyword argument ``name`` (or **kwargs)."""
-    try:
-        sig = inspect.signature(callable_obj)
-    except (TypeError, ValueError):
-        return False
-    for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
-            return True
-    return False
-
-
 def main():
     """Main analysis pipeline."""
 
@@ -2020,9 +1995,7 @@ def main():
             "tree_units": TREE_TIME_UNIT,
             "clock_rate": raxml_clock_rate,
         }
-        if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT and _supports_kwarg(
-            Reconciler.__init__, "independent_segments"
-        ):
+        if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT:
             reconciler_kwargs["independent_segments"] = True
         reconciler = Reconciler(raxml, **reconciler_kwargs)
 
@@ -2035,8 +2008,7 @@ def main():
         }
         if ANALYSIS_MODE == ANALYSIS_MODE_REASSORTMENT:
             argb_kwargs["max_sample_size"] = max(10, BEAM_WIDTH or 10)
-            if _supports_kwarg(ARGBuilder.__init__, "independent_segments"):
-                argb_kwargs["independent_segments"] = True
+            argb_kwargs["independent_segments"] = True
         argb = ARGBuilder(reconciler, raxml, **argb_kwargs)
 
         # Basic ARG reconstruction (caches candidate trellis for run_EM)
