@@ -134,10 +134,18 @@ def convert_with_metrics(
     start_extend = time.perf_counter()
     try:
         if hasattr(ts, "extend_haplotypes"):
-            before_unpaired = len(summarize_recombination_events(ts)["unpaired_recomb_node_ids"])
+            before_summary = summarize_recombination_events(ts)
+            before_unpaired = len(before_summary["unpaired_recomb_node_ids"])
+            before_n_events = int(before_summary["n_events"])
             extended_ts = ts.extend_haplotypes()
-            after_unpaired = len(summarize_recombination_events(extended_ts)["unpaired_recomb_node_ids"])
-            if extended_ts.num_edges <= ts.num_edges and after_unpaired <= before_unpaired:
+            after_summary = summarize_recombination_events(extended_ts)
+            after_unpaired = len(after_summary["unpaired_recomb_node_ids"])
+            after_n_events = int(after_summary["n_events"])
+            if (
+                extended_ts.num_edges <= ts.num_edges
+                and after_unpaired <= before_unpaired
+                and after_n_events == before_n_events
+            ):
                 ts = extended_ts
     except Exception as e:
         logging.warning("extend_haplotypes failed: %s", e)

@@ -285,7 +285,9 @@ def pair_recombination_events_from_arrays(
     paired_recomb_node_ids = set()
     residual_records = []
 
-    # Pass 1: pair equal-time twin recombinant parents directly on each child.
+    # Pass 1: pair equal-time, breakpoint-adjacent twin recombinant parents
+    # directly on each child so non-adjacent spans on the same child cannot
+    # steal partners from stacked adjacent twins on the same base lineage.
     for child, edge_indexes in sorted(child_to_edge_indexes.items()):
         intervals_by_parent = {}
         for edge_index in edge_indexes:
@@ -314,7 +316,7 @@ def pair_recombination_events_from_arrays(
             clusters = [records]
 
         for cluster in clusters:
-            pairs, leftovers = _pair_cluster_records(cluster, require_adjacent=False)
+            pairs, leftovers = _pair_cluster_records(cluster, require_adjacent=True)
             for rec_a, rec_b in pairs:
                 events.append(_make_event(child, rec_a, rec_b))
                 paired_recomb_node_ids.add(rec_a["parent"])
@@ -323,7 +325,7 @@ def pair_recombination_events_from_arrays(
 
     # Pass 2: pair residual equal-time, breakpoint-adjacent recombinant nodes
     # stacked on recombinant chains sharing the same underlying non-recombinant child.
-    unpaired_by_child = {}
+    pass2_leftovers = []
     if residual_records and times_arr is not None:
         base_cache = {}
 
@@ -356,11 +358,32 @@ def pair_recombination_events_from_arrays(
                     events.append(_make_event(base_child, rec_a, rec_b))
                     paired_recomb_node_ids.add(rec_a["parent"])
                     paired_recomb_node_ids.add(rec_b["parent"])
+                pass2_leftovers.extend(leftovers)
+    else:
+        pass2_leftovers = residual_records
+
+    # Pass 3: pair any remaining equal-time non-adjacent twin recombinant
+    # parents directly on the same child (e.g. gapped ancestral material).
+    unpaired_by_child = {}
+    if pass2_leftovers:
+        leftovers_by_child = {}
+        for rec in pass2_leftovers:
+            leftovers_by_child.setdefault(rec["direct_child"], []).append(rec)
+
+        for child, child_recs in sorted(leftovers_by_child.items()):
+            clusters = (
+                _cluster_records_by_time(child_recs)
+                if times_arr is not None
+                else [child_recs]
+            )
+            for cluster in clusters:
+                pairs, leftovers = _pair_cluster_records(cluster, require_adjacent=False)
+                for rec_a, rec_b in pairs:
+                    events.append(_make_event(child, rec_a, rec_b))
+                    paired_recomb_node_ids.add(rec_a["parent"])
+                    paired_recomb_node_ids.add(rec_b["parent"])
                 for rec in leftovers:
                     unpaired_by_child.setdefault(rec["direct_child"], []).append(rec["parent"])
-    else:
-        for rec in residual_records:
-            unpaired_by_child.setdefault(rec["direct_child"], []).append(rec["parent"])
 
     events.sort(
         key=lambda ev: (

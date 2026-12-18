@@ -10,6 +10,7 @@
 ##
 ##########################
 
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -874,7 +875,134 @@ class BoundarySCAR(SCAR):
         if not merged:
             return 0
         low, high = merged[0][0], merged[-1][1]
-        return sum(1 for boundary in self.boundary_positions if low < boundary < high)
+        return sum(
+            1
+            for boundary in self.boundary_positions
+            if low < boundary < high
+            and any(left <= boundary <= right for left, right in merged)
+        )
+
+    @staticmethod
+    def _tree_total_length(tree):
+        if hasattr(tree, "total_branch_length"):
+            return float(tree.total_branch_length)
+        if hasattr(tree, "preorder_edge_iter"):
+            return float(
+                math.fsum(
+                    float(edge.length)
+                    for edge in tree.preorder_edge_iter()
+                    if edge.length is not None
+                )
+            )
+        if hasattr(tree, "length") and callable(tree.length):
+            return float(tree.length())
+        return float(tree)
+
+    @staticmethod
+    def compute_genome_exposure_from_trees(
+        trees,
+        n_segments=None,
+        use_coalre_observability=True,
+    ):
+        """
+            Compute order-invariant whole-genome lineage-time exposure directly from
+            local segment trees.
+
+            Under the coalescent with reassortment (CoalRe), an active lineage carrying
+            K segments attempts whole-genome reassortment at rate rho, with observable
+            non-trivial segment-set split probability (1 - 2^(1 - K)). Using sorted
+            fsum over segment tree lengths makes the denominator bit-for-bit invariant
+            to segment ordering and immune to BoundarySCAR gap/end-segment bias.
+        """
+        tree_list = list(trees)
+        if not tree_list:
+            return 0.0
+        k_segments = int(n_segments) if n_segments is not None else len(tree_list)
+        if k_segments < 1:
+            return 0.0
+        lengths = sorted(BoundarySCAR._tree_total_length(tree) for tree in tree_list)
+        mean_tree_length = math.fsum(lengths) / float(len(lengths))
+        if mean_tree_length <= 0.0 or not math.isfinite(mean_tree_length):
+            return 0.0
+        if use_coalre_observability:
+            observability = 1.0 - (2.0 ** (1 - k_segments))
+        else:
+            observability = 1.0
+        return float(observability * mean_tree_length)
+
+    def estimate_genome_rate_from_event_count(
+        self,
+        event_count,
+        genome_exposure,
+        bounds=None,
+        n_segments=None,
+    ):
+        """
+            Estimate the whole-genome per-lineage reassortment rate (directly comparable
+            to CoalRe rho) from an order-invariant event count and whole-genome exposure,
+            along with the backward-compatible per-boundary rate genome_rate / max(1, K - 1).
+
+            Returns ``(genome_rate, diagnostics)``.
+        """
+        effective_bounds = self.bounds if bounds is None else bounds
+        lower, upper = float(effective_bounds[0]), float(effective_bounds[1])
+        if n_segments is not None:
+            k_segments = int(n_segments)
+            n_boundaries = max(1, k_segments - 1)
+        else:
+            n_boundaries = max(1, int(self.n_boundaries))
+            k_segments = int(self.n_boundaries) + 1 if self.n_boundaries > 0 else 1
+
+        if (
+            genome_exposure is None
+            or not np.isfinite(genome_exposure)
+            or float(genome_exposure) <= 0.0
+        ):
+            diagnostics = {
+                "event_count": int(event_count),
+                "genome_exposure": (
+                    float(genome_exposure)
+                    if (genome_exposure is not None and np.isfinite(genome_exposure))
+                    else None
+                ),
+                "unconstrained_genome_rate": None,
+                "genome_rate": None,
+                "per_boundary_rate": None,
+                "n_segments": int(k_segments),
+                "n_boundaries": int(n_boundaries),
+                "bounds": (lower, upper),
+                "status": "unidentifiable_rate",
+                "rate_units": "per_lineage_per_time_unit",
+            }
+            return None, diagnostics
+
+        exposure = float(genome_exposure)
+        unconstrained_rate = float(event_count) / exposure
+        genome_rate = float(np.clip(unconstrained_rate, lower, upper))
+        per_boundary_rate = float(genome_rate / float(n_boundaries))
+
+        lower_tol = max(1e-12, abs(lower) * 1e-12)
+        upper_tol = max(1e-12, abs(upper) * 1e-12) if np.isfinite(upper) else 0.0
+        if np.isfinite(lower) and genome_rate <= lower + lower_tol:
+            status = "hit_lower_bound"
+        elif np.isfinite(upper) and genome_rate >= upper - upper_tol:
+            status = "hit_upper_bound"
+        else:
+            status = "interior"
+
+        diagnostics = {
+            "event_count": int(event_count),
+            "genome_exposure": exposure,
+            "unconstrained_genome_rate": float(unconstrained_rate),
+            "genome_rate": genome_rate,
+            "per_boundary_rate": per_boundary_rate,
+            "n_segments": int(k_segments),
+            "n_boundaries": int(n_boundaries),
+            "bounds": (lower, upper),
+            "status": status,
+            "rate_units": "per_lineage_per_time_unit",
+        }
+        return genome_rate, diagnostics
 
     def _recomb_event_opportunities(self, child, left_parent, right_parent, child_links, intervals_by_edge):
         """Count boundaries compatible with the observed parental material split."""
